@@ -26,11 +26,12 @@ import uuid
 from app.core.config import DEFAULT_FIRM, MODEL_REGISTRY
 from app.storage import paths, disk
 from app.storage.repositories import CCMRepo, ExtractionRepo
-from app.services.readiness_kit import readiness_system_prompt, kit_info
-from app.services.kit_client import kit_meta
-from app.services.readiness_kit import KIT_NAME as KIT_NAME_READINESS
+from app.services.readiness_res import readiness_system_prompt, res_info
+from app.services.res_client import res_meta
+from app.services.readiness_res import RES_NAME as RES_NAME_READINESS
 from app.services.model_router import router
 from app.services import ccm_tables
+from app.services import run_instruction
 
 VALID_KINDS = {"missing", "conflict", "unclear", "confirmation_needed", "unbindable_instruction"}
 VALID_SEVERITIES = {"blocking", "attention"}
@@ -121,7 +122,7 @@ def _render_ccm(ccm: dict) -> str:
     text = (
         "===== DRAFT CLIENT CASE MEMORY (CCM) — UNDER REVIEW =====\n"
         "This is the draft picture the comprehension pass built. It is NOT yet\n"
-        "approved. Review it against the requirement index per your kit. You are\n"
+        "approved. Review it against the requirement index per your resource. You are\n"
         "blind to the source documents; the picture is all you have and all you\n"
         "may speak about.\n\n"
         + body
@@ -250,7 +251,7 @@ def _validate(parsed: dict) -> dict:
     return parsed
 
 
-def _resolve_ccm(client_id: str, case_id: str, team: str, firm: str) -> tuple[dict | None, str, int]:
+def _resolve_ccm(client_id: str, case_id: str, team: str, firm: str) -> tuple[dict | None, str, int, str | None]:
     """The picture to review: the approved CCM if one exists, else the draft the
     extraction pass produced.
 
@@ -263,11 +264,16 @@ def _resolve_ccm(client_id: str, case_id: str, team: str, firm: str) -> tuple[di
     """
     ccm = CCMRepo(team, firm).get_current(client_id, case_id)
     if ccm is not None:
-        return ccm, "ccm", CCMRepo(team, firm).get_version(client_id, case_id)
-    rec = ExtractionRepo(team, firm).get_result(client_id, case_id)
+        return ccm, "ccm", CCMRepo(team, firm).get_version(client_id, case_id), None
+    # THE NEWEST EXTRACTION THAT PRODUCED A PICTURE, not simply the newest one. A
+    # failed or stopped re-extraction replaces extraction.json, so reading that file
+    # alone made the review say "no draft picture" while a good one sat one step
+    # back in the run history. Verify already looks back the same way.
+    from app.services import run_history
+    rec = run_history.latest_good_extraction(team, client_id, case_id, firm)
     if rec and rec.get("draft_ccm"):
-        return rec["draft_ccm"], "draft", 0
-    return None, "none", 0
+        return rec["draft_ccm"], "draft", 0, run_history.run_id_of(rec, "extraction")
+    return None, "none", 0, None
 
 
 def _est_tokens(text: str) -> int:
@@ -287,7 +293,7 @@ def _est_tokens(text: str) -> int:
 
 
 @lru_cache(maxsize=1)
-def _est_tokens_of_kit() -> int:
+def _est_tokens_of_res() -> int:
     return _est_tokens(readiness_system_prompt())
 
 
@@ -306,7 +312,7 @@ def _model_context(model_id: str) -> tuple[int | None, str]:
     return cfg.get("context"), cfg.get("label", model_id)
 
 
-def _shipment_check(ccm_text: str, model_id: str) -> dict:
+def _fit_check(ccm_text: str, model_id: str) -> dict:
     """Confirm the whole kit and the whole CCM will fit the model's context.
 
     Both halves are load-bearing: the requirement index IS the list of things
@@ -314,22 +320,21 @@ def _shipment_check(ccm_text: str, model_id: str) -> dict:
     about. A prompt trimmed at either end produces a review that looks normal
     and is quietly wrong, so this refuses rather than sends.
     """
-    kit = kit_info()
-    kit_tokens = _est_tokens_of_kit()
+    res = res_info()
+    res_tokens = _est_tokens_of_res()
     ccm_tokens = _est_tokens(ccm_text)
-    total = kit_tokens + ccm_tokens
+    total = res_tokens + ccm_tokens
     context, label = _model_context(model_id)
     info = {
-        "kit_chars": kit["chars"],
-        "kit_tokens": kit_tokens,
+        "res_chars": res["chars"],
+        "res_tokens": res_tokens,
         "ccm_tokens": ccm_tokens,
         "prompt_tokens_est": total,
         "context": context,
-        "files": kit["files"],
     }
     if context and total + REVIEW_MAX_OUTPUT > context:
         info["error"] = (
-            f"The review shipment does not fit this model. The kit and CCM come to "
+            f"The review does not fit this model. The instructions and CCM come to "
             f"about {total:,} tokens and {label} holds {context:,}, "
             f"leaving no room for the {REVIEW_MAX_OUTPUT:,}-token answer. "
             f"Choose a longer-context model."
@@ -342,7 +347,7 @@ _IN_FLIGHT: set[tuple[str, str]] = set()
 
 def stream_review(client_id: str, case_id: str, model_id: str,
                   reasoning_effort: str | None = None,
-                  *, team: str, firm: str = DEFAULT_FIRM):
+                  *, team: str, firm: str = DEFAULT_FIRM, instruction: str | None = None):
     """Run the review as a stream, yielding seam events.
 
     Streaming is not cosmetic here. `complete()` has no retry for a transient
@@ -378,38 +383,55 @@ def stream_review(client_id: str, case_id: str, model_id: str,
         return
     _IN_FLIGHT.add(key)
     try:
-        yield from _stream_review_inner(client_id, case_id, model_id, reasoning_effort, team, firm)
+        yield from _stream_review_inner(client_id, case_id, model_id, reasoning_effort, team, firm,
+                                        instruction)
     finally:
         _IN_FLIGHT.discard(key)
 
 
 def _stream_review_inner(client_id: str, case_id: str, model_id: str,
-                         reasoning_effort: str | None, team: str, firm: str):
-    ccm, source, version = _resolve_ccm(client_id, case_id, team, firm)
+                         reasoning_effort: str | None, team: str, firm: str,
+                         instruction: str | None = None):
+    ccm, source, version, draft_run_id = _resolve_ccm(client_id, case_id, team, firm)
     if ccm is None:
         yield {"type": "error", "reason": "no_draft",
                "error": "This case has no draft picture yet — run extraction first."}
         return
 
-    ccm_text = _render_ccm(ccm)
-    ship = _shipment_check(ccm_text, model_id)
+    # The picture, then (if the adviser wrote one) their note — sized together, so
+    # a note can never be what tips a review over the model's limit unseen.
+    ccm_text = _render_ccm(ccm) + (run_instruction.for_review(instruction) or "")
+    ship = _fit_check(ccm_text, model_id)
     if "error" in ship:
-        yield {"type": "error", "reason": "too_large", "error": ship["error"], "shipment": ship}
+        yield {"type": "error", "reason": "too_large", "error": ship["error"], "sizing": ship,
+               "run_meta": {"front": "app", "cat": "sizing"}}
         return
 
-    yield {"type": "status", "stage": "shipping", "shipment": ship,
-           "message": (f"Sending the readiness kit ({ship['kit_tokens']:,} tokens est) "
-                       f"and the {'draft' if source == 'draft' else f'CCM v{version}'} "
+    yield {"type": "status", "stage": "preparing", "sizing": ship,
+           "message": (f"Preparing the review ({ship['res_tokens']:,} tokens est of instructions) "
+                       f"with the {'draft' if source == 'draft' else f'CCM v{version}'} "
                        f"({ship['ccm_tokens']:,} tokens est)…")}
 
     messages = [
         {"role": "system", "content": readiness_system_prompt()},
+        # The adviser's own note for this run, if they wrote one, goes AFTER the
+        # picture so the picture stays the front of the message. See run_instruction.
         {"role": "user", "content": ccm_text},
     ]
 
     text = ""
     tokens_in = tokens_out = reasoning_tokens = 0
     finish_reason = None
+    served_by = generation_id = None
+    trace = {}
+
+    def _run_meta(extra=None):
+        base = {"provider": served_by, "generation_id": generation_id,
+                "finish": finish_reason, "cutoff": finish_reason == "length",
+                "passes": 1, "trace": trace or None}
+        base.update(extra or {})
+        return {k: v for k, v in base.items() if v is not None}
+
     for ev in router.stream(model_id=model_id, messages=messages,
                             max_tokens=REVIEW_MAX_OUTPUT, temperature=0.0,
                             reasoning_effort=reasoning_effort):
@@ -419,8 +441,10 @@ def _stream_review_inner(client_id: str, case_id: str, model_id: str,
         elif kind == "delta":
             yield {"type": "delta", "text": ev.get("text", "")}
         elif kind == "error":
+            trace = ev.get("trace") or trace
             yield {"type": "error", "reason": "upstream",
-                   "error": ev.get("error", "unknown provider error"), "shipment": ship}
+                   "error": ev.get("error", "unknown provider error"), "sizing": ship,
+                   "run_meta": _run_meta()}
             return
         elif kind == "done":
             text = ev.get("text", "")
@@ -428,13 +452,16 @@ def _stream_review_inner(client_id: str, case_id: str, model_id: str,
             tokens_out = ev.get("tokens_out", 0) or 0
             reasoning_tokens = ev.get("reasoning_tokens", 0) or 0
             finish_reason = ev.get("finish_reason")
+            served_by = ev.get("provider_name")
+            generation_id = ev.get("generation_id")
+            trace = ev.get("trace") or trace
 
     if not (text or "").strip():
-        yield {"type": "error", "reason": "empty", "shipment": ship,
+        yield {"type": "error", "reason": "empty", "sizing": ship, "run_meta": _run_meta(),
                "tokens_in": tokens_in, "reasoning_tokens": reasoning_tokens,
-               "error": (f"The model produced {reasoning_tokens:,} tokens of reasoning and "
-                         f"no answer — it spent the whole output budget thinking. "
-                         f"Lower the reasoning effort, or choose another model.")}
+               "error": (f"The review used its whole output allowance thinking "
+                         f"({reasoning_tokens:,} tokens) and produced no answer. "
+                         f"Please run it again; if it happens again, tell your supplier.")}
         return
 
     # Truncation first. A review cut off mid-object is well-formed JSON as far as
@@ -442,14 +469,14 @@ def _stream_review_inner(client_id: str, case_id: str, model_id: str,
     # follow the output spec" — which is wrong, and sends you tuning the kit
     # instead of raising a number.
     if finish_reason == "length":
-        yield {"type": "error", "reason": "truncated", "shipment": ship,
+        yield {"type": "error", "reason": "truncated", "sizing": ship,
+               "run_meta": _run_meta(),
                "tokens_in": tokens_in, "tokens_out": tokens_out,
                "raw_tail": text[-400:],
                "error": (f"The review was cut off at the output limit "
-                         f"({tokens_out:,} of {REVIEW_MAX_OUTPUT:,} tokens) — the answer is "
-                         f"incomplete, not malformed. This case produces more findings than "
-                         f"the budget allows. Raise PP_REVIEW_MAX_OUTPUT, or pick a model with "
-                         f"a larger output ceiling.")}
+                         f"({tokens_out:,} of {REVIEW_MAX_OUTPUT:,} tokens), so the answer is "
+                         f"incomplete. This case has more findings than the allowance holds. "
+                         f"Please tell your supplier.")}
         return
 
     body = _strip_fences(text)
@@ -460,33 +487,39 @@ def _stream_review_inner(client_id: str, case_id: str, model_id: str,
         # not report finish_reason: an answer that starts as valid JSON and
         # never closes its braces was truncated, whatever the metadata says.
         if _looks_truncated(body):
-            yield {"type": "error", "reason": "truncated", "shipment": ship,
+            yield {"type": "error", "reason": "truncated", "sizing": ship,
+                   "run_meta": _run_meta(),
                    "tokens_in": tokens_in, "tokens_out": tokens_out,
                    "raw_tail": text[-400:],
-                   "error": (f"The review was cut off mid-answer after {tokens_out:,} tokens — "
-                             f"the JSON opens correctly and never closes. This case produces "
-                             f"more findings than the output budget allows. Raise "
-                             f"PP_REVIEW_MAX_OUTPUT (currently {REVIEW_MAX_OUTPUT:,}).")}
+                   "error": (f"The review was cut off mid-answer after {tokens_out:,} tokens "
+                             f"(allowance {REVIEW_MAX_OUTPUT:,}), so the answer is incomplete. "
+                             f"Please tell your supplier.")}
             return
         yield {"type": "error", "reason": "bad_json", "raw_head": text[:800],
-               "shipment": ship, "error": "The review model did not return valid JSON."}
+               "run_meta": _run_meta(),
+               "sizing": ship, "error": "The review model did not return valid JSON."}
         return
 
     review = _validate(parsed)
     review["review_id"] = f"rev_{uuid.uuid4().hex[:10]}"
     review["case_id"] = case_id
     review["ccm_source"] = source
+    # Which extraction's picture a draft review was made on (None for an approved
+    # CCM). Lets the run be traced to a run in the extraction history.
+    review["draft_run_id"] = draft_run_id
     review["ccm_version"] = version if source == "ccm" else ccm.get("_version", 0)
     review["generated_at"] = _now()
     review["model"] = model_id
     review["reasoning_effort"] = reasoning_effort
+    # Kept on the run it was sent with, so the history can show it beside that run.
+    review["instruction"] = instruction
     # The provider's own count, not our estimate. len//4 undercounts badly on
     # the requirement index (dense JSON tokenises nearer 2.5 chars/token), which
     # is why the estimate read ~64k while real runs reported far more.
     review["tokens_in"] = tokens_in
     review["tokens_out"] = tokens_out
     review["reasoning_tokens"] = reasoning_tokens
-    review["shipment"] = ship | {"tokens_in_actual": tokens_in}
+    review["sizing"] = ship | {"tokens_in_actual": tokens_in}
     # The review this one replaces is kept, whole — with whatever answers and
     # dismissals the adviser had recorded against it. Only a NEW run archives;
     # patch_finding saves the same review and must not.
@@ -494,26 +527,28 @@ def _stream_review_inner(client_id: str, case_id: str, model_id: str,
     run_history.archive_current("review", team, client_id, case_id, firm)
     # WHICH KIT PRODUCED THIS REVIEW. First question in any compliance review,
     # and unanswerable once kits can change without an app redeploy. Read from
-    # kit_meta rather than the shipment preflight so the checksum travels too —
+    # res_meta rather than the shipment preflight so the checksum travels too —
     # a version string can be reused, a sha256 cannot.
     try:
-        _meta = kit_meta(KIT_NAME_READINESS)
-        review["kit"] = KIT_NAME_READINESS
-        review["kit_version"] = _meta.get("version")
-        review["kit_sha256"] = _meta.get("sha256")
+        _meta = res_meta(RES_NAME_READINESS)
+        review["resource"] = RES_NAME_READINESS
+        review["res_version"] = _meta.get("version")
+        review["res_sha256"] = _meta.get("sha256")
     except Exception as _exc:                       # noqa: BLE001
         # Never lose a completed review over its own metadata. An unknown
         # version is honest; a discarded review is not.
-        review["kit"] = KIT_NAME_READINESS
-        review["kit_version"] = None
-        review["kit_error"] = str(_exc)[:200]
+        review["resource"] = RES_NAME_READINESS
+        review["res_version"] = None
+        review["res_error"] = str(_exc)[:200]
     save_review(client_id, case_id, review, team=team, firm=firm)
     yield {"type": "complete", "review": review,
            "tokens_in": tokens_in, "tokens_out": tokens_out,
            "reasoning_tokens": reasoning_tokens,
            # Passed out so the router can put it on the telemetry event without
            # re-reading the kit.
-           "kit_version": review.get("kit_version")}
+           "res_version": review.get("res_version"),
+           # How the call went, for the run's telemetry row. Counts and ids.
+           "run_meta": _run_meta()}
     # Ends here. A generator PAUSES at a yield, it does not stop: Starlette
     # calls next() once more after sending this frame, so any statement left
     # below would execute as a second, silent, full-price run.

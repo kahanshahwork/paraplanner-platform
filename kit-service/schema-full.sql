@@ -6,7 +6,8 @@
 -- licences correctly and then failed the moment an install reported usage,
 -- because installs/events/release_channel were never created.
 --
--- All seven tables the Worker queries are here. Nothing else is.
+-- Every table the Worker queries is here (the seven licensing and usage tables,
+-- config, and the fleet tables added in 0.7.14). Nothing else is.
 --
 -- WHAT LIVES HERE, AND WHAT DELIBERATELY DOES NOT
 -- Here: which installations exist, which licence each holds, what version they
@@ -80,7 +81,8 @@ CREATE TABLE IF NOT EXISTS events (
     ms                INTEGER DEFAULT 0,
     ok                INTEGER DEFAULT 1,
     error             TEXT,            -- a short reason only, never a payload
-    kit_version       TEXT
+    kit_version       TEXT,
+    meta              TEXT             -- compact JSON: provider, generation id, finish reason, timings
 );
 CREATE INDEX IF NOT EXISTS idx_events_install_day ON events(install_id, day);
 CREATE INDEX IF NOT EXISTS idx_events_day         ON events(day);
@@ -129,3 +131,81 @@ CREATE TABLE IF NOT EXISTS config (
     value      TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+-- ------------------------------------------------------------ fleet (0.7.14) --
+-- What an install says about itself, and what we need to look after it. Written
+-- to the free-tier rules in worker.js (see the FLEET block): few rows, one index
+-- at most, D1 only, retention enforced by the Worker once a day.
+
+-- One row per install: the latest health snapshot (version, screen build, file
+-- integrity, Office, kit/key/lease state, clock skew, security software). Only
+-- rewritten when it changes or is six hours old.
+CREATE TABLE IF NOT EXISTS install_health (
+    install_id     TEXT PRIMARY KEY,
+    updated_at     TEXT NOT NULL,
+    hash           TEXT NOT NULL DEFAULT '',
+    ui_build       TEXT NOT NULL DEFAULT '',
+    integrity      TEXT NOT NULL DEFAULT '',
+    integrity_bad  INTEGER NOT NULL DEFAULT 0,
+    data           TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Sign-ins, failed sign-ins, app starts, install checks and applied changes.
+-- Opaque ids only; names are joined from roster_members at read time.
+CREATE TABLE IF NOT EXISTS ops_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    install_id  TEXT NOT NULL,
+    ts          TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    team_id     TEXT,
+    user_id     TEXT,
+    role        TEXT,
+    ok          INTEGER NOT NULL DEFAULT 1,
+    detail      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ops_install_ts ON ops_events(install_id, ts);
+
+
+
+
+-- A firm owner's forgotten-password requests (0.7.15). The owner presses a button,
+-- reads the four-digit code to the supplier by phone, the supplier approves it in
+-- the admin panel, and the owner's screen lets them choose a new password. No
+-- password is ever stored or sent here; a few rows per firm per year.
+CREATE TABLE IF NOT EXISTS reset_requests (
+    id          TEXT PRIMARY KEY,
+    install_id  TEXT NOT NULL,
+    hostname    TEXT NOT NULL DEFAULT '',
+    code        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    decided_at  TEXT,
+    decided_by  TEXT,
+    used_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reset_status ON reset_requests(status, created_at);
+
+-- Removal orders (0.7.19, table removals). The admin panel signs an order; the PC fetches it and,
+-- after checking the signature itself, takes the program off that PC. The Worker only
+-- stores and hands over: it cannot make an order and does not hold the signing key.
+CREATE TABLE IF NOT EXISTS removals (
+    id            TEXT PRIMARY KEY,
+    fingerprint   TEXT NOT NULL,
+    install_id    TEXT NOT NULL DEFAULT '',
+    licence_hash  TEXT NOT NULL DEFAULT '',
+    hostname      TEXT NOT NULL DEFAULT '',
+    firm          TEXT NOT NULL DEFAULT '',
+    kind          TEXT NOT NULL,
+    payload       TEXT NOT NULL,
+    sig           TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    created_at    TEXT NOT NULL,
+    created_by    TEXT NOT NULL DEFAULT '',
+    expires_at    TEXT NOT NULL,
+    seen_at       TEXT,
+    done_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_removals_fp ON removals(fingerprint, status);
+

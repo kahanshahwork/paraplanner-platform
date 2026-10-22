@@ -88,6 +88,21 @@ export const api = {
     req("POST", `/api/auth/users/${id}/status?status=${status}`),
   setPassword: (id, password) =>
     req("POST", `/api/auth/users/${id}/password`, { password }),
+  // Choose your own password. Needs the one you have now (the temporary one an
+  // owner gave you, if that is what you are replacing).
+  changeOwnPassword: (current_password, new_password) =>
+    req("POST", "/api/auth/password/change", { current_password, new_password }),
+
+  // The copyright notice and the terms of use. The notice is public: it is shown
+  // before anybody signs in. Acceptance belongs to the signed-in person.
+  legalNotice: () => req("GET", "/api/legal/notice"),
+  acceptTerms: (version) => req("POST", "/api/legal/accept", { version }),
+
+  // A firm owner's forgotten password. Public, because the owner cannot sign in.
+  // The supplier approves the request; see services/recovery.py for the rules.
+  forgotRequest: () => req("POST", "/api/auth/forgot/request"),
+  forgotStatus: (d) => req("POST", "/api/auth/forgot/status", d),
+  forgotComplete: (d) => req("POST", "/api/auth/forgot/complete", d),
 
   // settings (owner only). Secrets are never returned by getSettings — the
   // server sends a fingerprint, so there is nothing here to leak into the page.
@@ -294,10 +309,13 @@ export const api = {
   // mode: "fresh" builds a new picture from the selected documents (as always);
   // "add" reads the selected documents together with the existing picture and
   // returns one complete picture.
-  extractStreamUrl: (clientId, caseId, runId, mode) =>
+  // instruction: the adviser's own note for this run, optional (at most
+  // RUN_MESSAGE_MAX characters — the server checks again).
+  extractStreamUrl: (clientId, caseId, runId, mode, instruction) =>
     `${BASE}/api/clients/${clientId}/cases/${caseId}/extract-stream`
     + `?run_id=${encodeURIComponent(runId)}`
-    + (mode === "add" ? "&mode=add" : ""),
+    + (mode === "add" ? "&mode=add" : "")
+    + (instruction && instruction.trim() ? `&instruction=${encodeURIComponent(instruction.trim())}` : ""),
   listExtractionRuns: (clientId, caseId) =>
     req("GET", `/api/clients/${clientId}/cases/${caseId}/extraction/runs`),
   getExtractionRun: (clientId, caseId, runId) =>
@@ -315,11 +333,17 @@ export const api = {
   newRunId: () => (crypto.randomUUID ? crypto.randomUUID()
                                      : String(Date.now()) + Math.random()),
   cancelRun: (runId) => req("POST", `/api/chat/runs/${runId}/cancel`),
+  // The desktop pets (0.7.17): the settings and what is running now. Changing the settings
+  // is allowed only from the PC the app is installed on (the server says 403 otherwise).
+  petsState: () => req("GET", "/api/pets/state"),
+  petsClick: (since) => req("GET", `/api/pets/click?since=${since}`),
+  petsSetPrefs: (patch) => req("PUT", "/api/pets/prefs", patch),
 
-  reviewStreamUrl: (clientId, caseId, modelId, effort, runId) => {
+  reviewStreamUrl: (clientId, caseId, modelId, effort, runId, instruction) => {
     const q = new URLSearchParams({ model_id: modelId || "" });
     if (effort) q.set("reasoning_effort", effort);
     if (runId) q.set("run_id", runId);
+    if (instruction && instruction.trim()) q.set("instruction", instruction.trim());
     return `${BASE}/api/clients/${clientId}/cases/${caseId}/review/stream?${q}`;
   },
 

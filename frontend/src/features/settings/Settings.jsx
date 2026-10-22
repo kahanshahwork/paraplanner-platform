@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../../api/client";
 import { useAuth } from "../auth/AuthContext";
+import { myBuild } from "../../lib/uiBuild";
+import { TermsDialog } from "../auth/LegalNotice";
 import "./settings.css";
 
 /**
@@ -44,12 +47,12 @@ const CLEAR_ME = "__clear__";
 // is worse than no page.
 const SECTIONS = [
   {
-    id: "kits",
+    id: "licence",
     title: "Licence",
     blurb: "The key issued by your supplier. Everything else this " +
            "installation needs arrives when it is activated.",
-    keys: ["PP_KIT_API_KEY"],
-    status: "kits",
+    keys: ["PP_LICENCE_KEY"],
+    status: "res",
   },
 ];
 
@@ -62,7 +65,7 @@ function ManagedBlock({ managed, activation }) {
   const rows = [
     ["Licensed to", firm || "not activated yet"],
     ["Model access", managed.PP_OPENROUTER_API_KEY?.set ? "Supplied" : "Not supplied"],
-    ["Advice kits", managed.PP_KIT_API_URL?.set ? "Supplied" : "Not supplied"],
+    ["Advice content", managed.PP_RES_URL?.set ? "Supplied" : "Not supplied"],
     ["Usage reporting", managed.PP_CONTROL_URL?.set ? "On" : "Not supplied"],
   ];
   return (
@@ -93,50 +96,9 @@ function StatusLine({ result, busy }) {
   );
 }
 
-/** The four-condition breakdown, shown only when reporting is not working. */
-function ReportingChecks({ diagnosis }) {
-  if (!diagnosis) return null;
-  const { checks = [], queued_now, batches_accepted, batches_rejected,
-          reporting_events = [], install_id } = diagnosis;
-  return (
-    <div className="set-diag">
-      <ol className="set-checks">
-        {checks.map((c) => (
-          <li key={c.name} className={c.ok === true ? "ok" : c.ok === false ? "bad" : "unknown"}>
-            <span className="set-dot" aria-hidden="true" />
-            <div>
-              <strong>{c.name}</strong>
-              <p>{c.detail}</p>
-            </div>
-          </li>
-        ))}
-      </ol>
-      <div className="set-counters">
-        <span><strong>{queued_now ?? 0}</strong> waiting to send</span>
-        <span><strong>{batches_accepted ?? 0}</strong> batches accepted</span>
-        <span><strong>{batches_rejected ?? 0}</strong> rejected</span>
-      </div>
-      {install_id && (
-        <p className="set-note">
-          This installation reports as <code>{install_id}</code>.
-        </p>
-      )}
-      {/* Says which operations report, because "the dashboard is empty" and
-          "the thing you ran does not report" are different problems and only
-          one of them is a fault. */}
-      {reporting_events.length > 0 && (
-        <p className="set-note">
-          Reported operations: {reporting_events.join(", ")}. A case-bound chat
-          turn reports as <code>soa.chat</code> because it sends the SoA kit and
-          costs far more than an ordinary message.
-        </p>
-      )}
-    </div>
-  );
-}
-
 export default function Settings() {
-  const { user } = useAuth();
+  const { user, copyright, terms } = useAuth();
+  const [showTerms, setShowTerms] = useState(false);
   const [config, setConfig] = useState(null);
   const [status, setStatus] = useState(null);
   const [install, setInstall] = useState(null);
@@ -398,32 +360,6 @@ export default function Settings() {
           {section.status && (
             <StatusLine result={status?.[section.status]} busy={checking && !status} />
           )}
-
-          {section.id === "reporting" && (
-            <div className="set-reporting">
-              <div className="set-actions">
-                <button className="btn btn-sm" onClick={runTest} disabled={testing}>
-                  {testing ? "Sending…" : "Send a test event"}
-                </button>
-                <span className="set-help">
-                  Registers this installation and sends one event, then reports
-                  exactly what came back.
-                </span>
-              </div>
-              {testResult && (
-                <div className={"set-testresult " + (testResult.ok ? "ok" : "bad")}>
-                  <strong>
-                    {testResult.ok ? "Reporting works." :
-                      `Stopped at: ${testResult.stage || "unknown"}`}
-                  </strong>
-                  <span>{testResult.detail}</span>
-                </div>
-              )}
-              <ReportingChecks
-                diagnosis={testResult?.diagnosis ||
-                           status?.reporting?.diagnosis} />
-            </div>
-          )}
         </section>
       ))}
 
@@ -448,13 +384,45 @@ export default function Settings() {
             <div><dt>Data folder</dt><dd><code>{install.data_root}</code></dd></div>
             <div><dt>Settings file</dt><dd><code>{install.settings_file}</code></dd></div>
             <div><dt>Teams</dt><dd>{install.teams}</dd></div>
+            {/* The answer to "is this the new screen?". A version number cannot
+                say; these can. */}
+            <div><dt>Screens on this PC</dt><dd><code>{install.ui_build || "unknown"}</code></dd></div>
+            <div><dt>Screens in this browser</dt>
+              <dd><code>{myBuild()}</code>
+                {install.ui_build && myBuild() !== install.ui_build && (
+                  <span className="set-warn-inline"> — older than this PC holds; reload the page (Ctrl+F5)</span>)}
+              </dd></div>
+            <div><dt>Copyright and privacy policy</dt>
+              <dd>{terms?.accepted ? `accepted by you (version ${terms.version})` : "not accepted yet"}{" "}
+                <button type="button" className="auth-link" onClick={() => setShowTerms(true)}>Read</button></dd></div>
+            <div><dt>Supplier connection</dt>
+              <dd>{testing ? "Sending…" : (testResult?.detail || status?.reporting?.detail || "not checked")}{" "}
+                <button type="button" className="auth-link" onClick={runTest} disabled={testing}>Check now</button></dd></div>
+            <div><dt>Installed files</dt>
+              <dd>{{ ok: "all match the build", bad: `${install.integrity?.bad_count ?? "some"} differ from the build`,
+                      unknown: "not checked" }[install.integrity?.status || "unknown"]}</dd></div>
           </dl>
           <p className="set-note">
             Client data lives in the data folder and never leaves this machine.
             Back that folder up and the firm's work is safe.
           </p>
+          <p className="set-note">
+            {copyright} ParaIQ is proprietary software: no part of it may be copied,
+            dissected, reverse engineered, rebranded or reproduced.{" "}
+            <button type="button" className="auth-link" onClick={() => setShowTerms(true)}>
+              Terms &amp; copyright
+            </button>
+          </p>
         </section>
       )}
+      <section className="card set-card">
+        <div className="set-cardhead">
+          <h2>Pets <span className="set-pill">New in 0.7.17</span></h2>
+          <p>A small animated Orin at a screen for each job that is running, shown on your desktop over your other programs, with the case name on it. Switch them on or off, and choose their size, here.</p>
+        </div>
+        <Link className="btn" to="/pets">Pet settings</Link>
+      </section>
+      {showTerms && <TermsDialog onClose={() => setShowTerms(false)} />}
     </div>
   );
 }

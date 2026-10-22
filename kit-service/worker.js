@@ -36,7 +36,7 @@ const KNOWN_KITS = ["comprehension", "readiness", "soa"];
 // the demo Worker and the live Worker can silently run different code. This
 // string is reported by /admin/status so promote.py can say "live is older than
 // demo" instead of leaving it to memory. Change it whenever worker.js changes.
-const WORKER_BUILD = "2026-10-14";
+const WORKER_BUILD = "2026-10-20.4";
 
 // WHICH ParaIQ THIS CONTROL PLANE SERVES: "live" (clients) or "demo" (the
 // supplier's own copy). Set by the plain-text variable CHANNEL on the Worker; a
@@ -60,7 +60,7 @@ export default {
 
     if (path.startsWith("/v1/")) return control(request, env, path);
 
-    const m = path.match(/^\/kits\/([a-z0-9_-]+)$/);
+    const m = path.match(/^\/(?:kits|res)\/([a-z0-9_-]+)$/);
     if (!m) return json({ error: "not found" }, 404);
     return serveKit(request, env, ctx, m[1]);
   },
@@ -121,9 +121,11 @@ async function serveKit(request, env, ctx, name) {
     "X-Kit-Version": String(meta.version),
     "X-Kit-SHA256": meta.sha256,
     "X-Kit-Files": (meta.files || []).join(","),
+    "X-Res-Version": String(meta.version),
+    "X-Res-SHA256": meta.sha256,
     "Cache-Control": "no-cache",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Expose-Headers": "ETag, X-Kit-Version, X-Kit-SHA256, X-Kit-Files",
+    "Access-Control-Expose-Headers": "ETag, X-Kit-Version, X-Kit-SHA256, X-Kit-Files, X-Res-Version, X-Res-SHA256",
   };
 
   if ((request.headers.get("If-None-Match") || "") === etag) {
@@ -139,6 +141,10 @@ async function serveKit(request, env, ctx, name) {
  * ------------------------------------------------------------------ */
 
 async function admin(request, env, path) {
+  return adminInner(request, env, path);
+}
+
+async function adminInner(request, env, path) {
   if (!env.ADMIN_SECRET) {
     return json({ error: "ADMIN_SECRET is not set on this Worker" }, 500);
   }
@@ -1016,14 +1022,21 @@ async function admin(request, env, path) {
     const alters = [
       "ALTER TABLE installs ADD COLUMN fingerprint TEXT DEFAULT ''",
       "ALTER TABLE installs ADD COLUMN hostname TEXT DEFAULT ''",
+      "ALTER TABLE events ADD COLUMN meta TEXT",
     ];
     const done = [];
     for (const sql of alters) {
       try { await env.DB.prepare(sql).run(); done.push(sql); }
       catch (e) { if (!String(e).includes("duplicate column")) throw e; }
     }
-    return json({ ok: true, applied: done.length });
+    // The PC-state tables (health snapshot, password resets, terms counts).
+    await ensureSchema(env);
+    return json({ ok: true, applied: done.length, fleet_tables: true });
   }
+
+  // ---- the PCs screen, password-reset approvals, the terms text ----
+  const pcs = await pcAdmin(request, env, path);
+  if (pcs) return pcs;
 
   return json({ error: "not found" }, 404);
 }
@@ -1160,7 +1173,7 @@ async function machineAllowed(env, request, licenceHash) {
 const EVENT_COLUMNS = [
   "team_id", "user_id", "role", "event", "model",
   "tokens_in", "tokens_out", "reasoning_tokens", "cached_tokens",
-  "ms", "ok", "error", "kit_version",
+  "ms", "ok", "error", "kit_version", "res_version", "meta",
 ];
 
 async function control(request, env, path) {
@@ -1183,7 +1196,7 @@ async function control(request, env, path) {
   // "your licence was withdrawn" apart from "the network ate the request" —
   // and those two must produce different behaviour: one locks immediately, the
   // other waits out the grace period.
-  if (licence.status !== "active" && path !== "/v1/lease") {
+  if (licence.status !== "active" && path !== "/v1/lease" && path !== "/v1/removal" && path !== "/v1/removal/done") {
     return json({ error: "licence not valid" }, 403);
   }
 
@@ -1197,6 +1210,7 @@ async function control(request, env, path) {
   if (!installId) return json({ error: "install_id is required" }, 400);
 
   const now = new Date().toISOString();
+  try { await ensureSchema(env); } catch (e) { /* the lease must still answer */ }
 
   // ---- the lease: "am I still allowed to run?" ----
   //
@@ -1275,6 +1289,13 @@ async function control(request, env, path) {
     const machine = await registerMachine(env, request, body, licenceHash,
                                           licence, installId, now);
 
+    // WHAT THE INSTALL SAYS ABOUT ITSELF, kept as one row per install and only
+    // rewritten when it changed or has aged six hours. Never allowed to fail the
+    // heartbeat: a health write that errors must not stop a firm being told its
+    // model key or its settings.
+    try { await storeHealth(env, installId, body.health, now); } catch (e) { /* ignore */ }
+    try { await maybePurge(env, now); } catch (e) { /* ignore */ }
+
     const rel = await env.DB.prepare(
       "SELECT app_version, notes FROM release_channel WHERE id = 1").first();
     const cfg = licence.config || {};
@@ -1291,6 +1312,7 @@ async function control(request, env, path) {
                   // migration and a re-installation.
                   control_url: cfg.control_url || null,
                   kit_url: cfg.kit_url || null,
+                  res_url: cfg.kit_url || null,
                   // Handed down on every heartbeat, so changing which model
                   // runs a task is one edit here rather than a release.
                   models: await globalModels(env),
@@ -1328,7 +1350,9 @@ async function control(request, env, path) {
                   // it is pending can say so on screen, instead of the firm
                   // discovering it when a kit fetch fails for no stated reason.
                   install_status: machine.status,
-                  install_reason: machine.reason || null });
+                  install_reason: machine.reason || null,
+                  // The terms-of-use version, so a changed text is noticed.
+                  commands: await commandsFor(env, installId) });
   }
 
   // ---- activation: the app asks who it is and what it may use ----
@@ -1368,6 +1392,7 @@ async function control(request, env, path) {
       config: approved ? {
         openrouter_key: cfg.openrouter_key || "",
         kit_url: cfg.kit_url || "",
+        res_url: cfg.kit_url || "",
         control_url: cfg.control_url || "",
         // GLOBAL, NOT PER FIRM. Which model runs which task is a product
         // decision, the same for everybody — a per-firm table would mean four
@@ -1421,16 +1446,24 @@ async function control(request, env, path) {
 
   if (path === "/v1/events") {
     const events = Array.isArray(body.events) ? body.events.slice(0, 200) : [];
+    const cmds = await commandsFor(env, installId);
+
+    // The PC's state and the two rare record kinds ride the same request, so
+    // the PCs screen costs no extra Worker request, ever.
+    try { await storeHealth(env, installId, body.health, now); } catch (e) { /* ignore */ }
+    const extra = opsRows(env, installId, body.ops, now);
+    if (extra.length) { try { await env.DB.batch(extra); } catch (e) { /* ignore */ } }
+
     if (!events.length) {
-      return json({ ok: true, stored: 0,
+      return json({ ok: true, stored: 0, commands: cmds,
                     config_version: await configVersion(env, licence) });
     }
 
     const stmt = env.DB.prepare(
       `INSERT INTO events (install_id, ts, day, team_id, user_id, role, event,
                            model, tokens_in, tokens_out, reasoning_tokens,
-                           cached_tokens, ms, ok, error, kit_version)
-       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)`);
+                           cached_tokens, ms, ok, error, kit_version, meta)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)`);
 
     const rows = [];
     for (const e of events) {
@@ -1441,30 +1474,129 @@ async function control(request, env, path) {
       for (const c of EVENT_COLUMNS) f[c] = e[c];
       const ts = typeof e.ts === "number"
         ? new Date(e.ts * 1000).toISOString() : now;
+      let meta = null;
+      if (f.meta && typeof f.meta === "object") meta = JSON.stringify(f.meta).slice(0, META_MAX);
+      else if (typeof f.meta === "string") meta = f.meta.slice(0, META_MAX);
       rows.push(stmt.bind(
         installId, ts, ts.slice(0, 10),
         str(f.team_id, 64), str(f.user_id, 64), str(f.role, 20),
         str(f.event, 60), str(f.model, 120),
         num(f.tokens_in), num(f.tokens_out), num(f.reasoning_tokens),
         num(f.cached_tokens), num(f.ms),
-        f.ok === false ? 0 : 1, str(f.error, 200), str(f.kit_version, 60)));
+        f.ok === false ? 0 : 1, str(f.error, ERROR_MAX), str(f.res_version || f.kit_version, 60), meta));
+    }
+
+    // ONE DAILY LIMIT PER INSTALL. A program stuck in a loop must not fill the
+    // free plan's daily write allowance for every other firm. The limit is far
+    // above any real day's work; hitting it is itself reported by the app.
+    let dropped = 0;
+    if (rows.length) {
+      const today = now.slice(0, 10);
+      const have = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM events WHERE install_id = ?1 AND day = ?2"
+      ).bind(installId, today).first();
+      const room = Math.max(0, DAILY_EVENT_CAP - ((have && have.n) || 0));
+      if (rows.length > room) { dropped = rows.length - room; rows.length = room; }
     }
     if (rows.length) await env.DB.batch(rows);
-    // THE VERSION RIDES BACK ON A REQUEST THAT ALREADY HAPPENS.
-    //
-    // Config used to reach a running install only via hello(), on a one hour
-    // timer, so a change on the control panel landed somewhere between nought
-    // and sixty minutes later. That is not slow so much as UNPREDICTABLE: a
-    // supplier could not tell "not applied yet" from "did not save" from
-    // "broken", and the usual advice was to restart an app the whole office is
-    // working through.
-    //
-    // This response was discarded. Events already post every thirty seconds
-    // whenever there is unsent work, authenticated, to this same Worker — so
-    // the version costs one indexed read on a round trip already being made,
-    // and no new request from any install, ever.
-    return json({ ok: true, stored: rows.length,
+    // THE VERSION RIDES BACK ON A REQUEST THAT ALREADY HAPPENS, so a changed
+    // setting reaches a running install within about a minute at no extra cost.
+    return json({ ok: true, stored: rows.length, dropped, commands: cmds,
                   config_version: await configVersion(env, licence) });
+  }
+
+  // ---- the firm owner's forgotten password: a request the supplier approves ----
+  //
+  // WHY IT LOOKS LIKE THIS. Nobody can be shown a password (they are stored
+  // one-way), and nobody at a firm should be asked to run a script. So the
+  // owner presses a button; we get a request carrying a four-digit number the
+  // owner reads out over the phone; we approve it in the admin panel; the
+  // owner's own screen then lets them choose a new password. The Worker never
+  // sees a password. It only says yes or no to a request this install made.
+  //
+  // Cheap by construction: one row per request, a few requests a year per
+  // firm, and the polling that follows is one tiny read.
+  if (path === "/v1/reset/request") {
+    const since = new Date(Date.parse(now) - 3600000).toISOString();
+    const recent = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM reset_requests WHERE install_id = ?1 AND created_at > ?2"
+    ).bind(installId, since).first();
+    if (recent && recent.n >= 5)
+      return json({ error: "too many requests - try again in an hour" }, 429);
+    const rnd = new Uint8Array(12);
+    crypto.getRandomValues(rnd);
+    const id = "rst_" + Array.from(rnd.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+    // Four digits, from the same random source. Not a secret (it is read aloud);
+    // it only lets the supplier be sure they approve the request the owner is
+    // looking at.
+    const code = String(((rnd[8] << 24 | rnd[9] << 16 | rnd[10] << 8 | rnd[11]) >>> 0) % 10000)
+      .padStart(4, "0");
+    const expires = new Date(Date.parse(now) + RESET_TTL_MIN * 60000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE reset_requests SET status = 'expired' WHERE install_id = ?1 AND status IN ('pending', 'approved')"
+      ).bind(installId),
+      env.DB.prepare(
+        `INSERT INTO reset_requests (id, install_id, hostname, code, status, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)`
+      ).bind(id, installId, String(body.hostname || "").slice(0, 80), code, now, expires),
+    ]);
+    return json({ ok: true, id, code, expires_at: expires });
+  }
+
+  if (path === "/v1/reset/status") {
+    const row = await env.DB.prepare(
+      "SELECT status, expires_at FROM reset_requests WHERE id = ?1 AND install_id = ?2"
+    ).bind(String(body.id || "").slice(0, 40), installId).first();
+    if (!row) return json({ ok: true, status: "unknown" });
+    let status = row.status;
+    if ((status === "pending" || status === "approved") && row.expires_at < now) status = "expired";
+    return json({ ok: true, status, expires_at: row.expires_at });
+  }
+
+  if (path === "/v1/reset/used") {
+    await env.DB.prepare(
+      `UPDATE reset_requests SET status = 'used', used_at = ?3
+        WHERE id = ?1 AND install_id = ?2 AND status = 'approved'`
+    ).bind(String(body.id || "").slice(0, 40), installId, now).run();
+    return json({ ok: true });
+  }
+
+  // ---- removal orders. A PC asks every few minutes whether the supplier has signed
+  // one for it; the answer is read-only unless there is one. Works for a paused or
+  // revoked licence too, because a withdrawn licence is when an order is likeliest.
+  if (path === "/v1/removal") {
+    const fp = String(body.fingerprint || request.headers.get("x-machine") || "").slice(0, 64);
+    if (!fp) return json({ ok: true, removal: null });
+    const o = await env.DB.prepare(
+      `SELECT id, payload, sig, seen_at FROM removals
+        WHERE fingerprint = ?1 AND licence_hash = ?2 AND status = 'pending' AND expires_at > ?3
+        ORDER BY created_at DESC LIMIT 1`
+    ).bind(fp, licenceHash, now).first();
+    if (!o) return json({ ok: true, removal: null });
+    if (!o.seen_at)
+      await env.DB.prepare("UPDATE removals SET seen_at = ?2 WHERE id = ?1").bind(o.id, now).run();
+    return json({ ok: true, removal: { id: o.id, payload: o.payload, sig: o.sig } });
+  }
+
+  if (path === "/v1/removal/done") {
+    const fp = String(body.fingerprint || request.headers.get("x-machine") || "").slice(0, 64);
+    await env.DB.prepare(
+      `UPDATE removals SET status = 'done', done_at = ?3
+        WHERE id = ?1 AND fingerprint = ?2 AND licence_hash = ?4 AND status = 'pending'`
+    ).bind(String(body.id || "").slice(0, 64), fp, now, licenceHash).run();
+    return json({ ok: true });
+  }
+
+  // ---- the terms of use: one text for every firm, edited in the admin panel ----
+  if (path === "/v1/terms") {
+    const r = await env.DB.prepare(
+      "SELECT key, value FROM config WHERE key IN ('terms_version', 'terms_title', 'terms_text')"
+    ).all();
+    const t = {};
+    for (const x of ((r && r.results) || [])) t[x.key] = x.value;
+    return json({ ok: true, version: t.terms_version || "", title: t.terms_title || "",
+                  text: t.terms_text || "" });
   }
 
   return json({ error: "not found" }, 404);
@@ -1759,6 +1891,549 @@ function preflight() {
  *
  * The /admin/* API is unchanged. The admin app calls it.
  */
+/* ------------------------------------------------------------------ *
+ * WHAT THE WORKER KNOWS ABOUT EACH PC (0.7.18)
+ *
+ * ONE MISSION: show the state, behaviour and errors of every install so a
+ * problem can be debugged without asking anybody to run anything. Three things
+ * arrive, and nothing else:
+ *   1. a HEALTH SNAPSHOT (one row per install, rewritten only when it changed
+ *      or is six hours old): version, screen build, file check, network checks,
+ *      who is signed in, Office, disk;
+ *   2. EVENTS, one per model job or program problem, success or failure, with
+ *      the exact message the person saw and the run's details in `meta`;
+ *   3. two rare records (terms accepted, password reset) in ops_events.
+ *
+ * FREE-PLAN RULES (Workers 100,000 requests/day, 50 D1 queries per call; D1
+ * 100,000 rows written/day; KV 1,000 writes/day): nothing here writes or lists
+ * KV; the PCs screens read D1 only, batched; each install may store at most
+ * DAILY_EVENT_CAP events a day, so a loop on one PC cannot use up the allowance
+ * of the others; one bounded purge a day runs from whichever hello is first.
+ * ------------------------------------------------------------------ */
+
+// Only two kinds of record go to ops_events now: the count of who accepted the
+// terms of use, and that a password was reset. Everything else about a PC is in
+// its health snapshot or in the events table.
+const OPS_KINDS = new Set(["terms.accepted", "password.reset"]);
+const HEALTH_MAX = 6000;
+const RETENTION_DAYS = { ops: 365, events: 400, resets: 60 };
+const DAILY_EVENT_CAP = 1500;     // events one install may store per day
+const ERROR_MAX = 600;            // the message a person saw, kept whole
+const META_MAX = 1500;            // the run's details (provider, generation id, ...)
+
+const RESET_TTL_MIN = 30;
+
+let _schemaReady = null;
+
+const FLEET_DDL = [
+  `CREATE TABLE IF NOT EXISTS install_health (
+     install_id     TEXT PRIMARY KEY,
+     updated_at     TEXT NOT NULL,
+     hash           TEXT NOT NULL DEFAULT '',
+     ui_build       TEXT NOT NULL DEFAULT '',
+     integrity      TEXT NOT NULL DEFAULT '',
+     integrity_bad  INTEGER NOT NULL DEFAULT 0,
+     data           TEXT NOT NULL DEFAULT '{}'
+   )`,
+  `CREATE TABLE IF NOT EXISTS ops_events (
+     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+     install_id  TEXT NOT NULL,
+     ts          TEXT NOT NULL,
+     day         TEXT NOT NULL,
+     kind        TEXT NOT NULL,
+     team_id     TEXT,
+     user_id     TEXT,
+     role        TEXT,
+     ok          INTEGER NOT NULL DEFAULT 1,
+     detail      TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_ops_install_ts ON ops_events(install_id, ts)`,
+  `CREATE TABLE IF NOT EXISTS reset_requests (
+     id          TEXT PRIMARY KEY,
+     install_id  TEXT NOT NULL,
+     hostname    TEXT NOT NULL DEFAULT '',
+     code        TEXT NOT NULL,
+     status      TEXT NOT NULL DEFAULT 'pending',
+     created_at  TEXT NOT NULL,
+     expires_at  TEXT NOT NULL,
+     decided_at  TEXT,
+     decided_by  TEXT,
+     used_at     TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_reset_status ON reset_requests(status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS removals (
+     id            TEXT PRIMARY KEY,
+     fingerprint   TEXT NOT NULL,
+     install_id    TEXT NOT NULL DEFAULT '',
+     licence_hash  TEXT NOT NULL DEFAULT '',
+     hostname      TEXT NOT NULL DEFAULT '',
+     firm          TEXT NOT NULL DEFAULT '',
+     kind          TEXT NOT NULL,
+     payload       TEXT NOT NULL,
+     sig           TEXT NOT NULL,
+     status        TEXT NOT NULL DEFAULT 'pending',
+     created_at    TEXT NOT NULL,
+     created_by    TEXT NOT NULL DEFAULT '',
+     expires_at    TEXT NOT NULL,
+     seen_at       TEXT,
+     done_at       TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_removals_fp ON removals(fingerprint, status)`,
+];
+
+/* Create what the fleet code needs, once per Worker isolate. A pasted Worker
+ * whose operator forgot POST /admin/migrate must still work: the first request
+ * after a deploy builds the tables itself. Reads only when nothing is missing. */
+function ensureSchema(env) {
+  if (!env.DB) return Promise.resolve();
+  if (!_schemaReady) {
+    _schemaReady = (async () => {
+      // One round trip for all of it (a cold isolate is the costliest request we
+      // serve, and the free plan allows 50 D1 queries per invocation).
+      await env.DB.batch(FLEET_DDL.map((sql) => env.DB.prepare(sql)));
+      const cols = await env.DB.prepare("PRAGMA table_info(events)").all();
+      const have = new Set(((cols && cols.results) || []).map((c) => c.name));
+      if (have.size && !have.has("meta")) {
+        try { await env.DB.prepare("ALTER TABLE events ADD COLUMN meta TEXT").run(); }
+        catch (e) { if (!String(e).includes("duplicate column")) throw e; }
+      }
+    })().catch((e) => { _schemaReady = null; throw e; });
+  }
+  return _schemaReady;
+}
+
+/* What every reply to an install carries back: the terms-of-use version, so a
+ * changed text is noticed. One cheap read. */
+async function commandsFor(env, installId) {
+  const out = { terms_version: "" };
+  try {
+    const r = await env.DB.prepare(
+      "SELECT value FROM config WHERE key = 'terms_version'").first();
+    if (r && r.value) out.terms_version = String(r.value);
+  } catch (e) { /* asking for nothing is always safe */ }
+  return out;
+}
+
+async function storeHealth(env, installId, health, now) {
+  if (!health || typeof health !== "object" || Array.isArray(health)) return;
+  let data = JSON.stringify(health);
+  if (data.length > HEALTH_MAX) {
+    data = JSON.stringify({ truncated: true, ui_build: health.ui_build,
+                            integrity: health.integrity, v: health.v });
+  }
+  const hash = await sha256(data);
+  const prev = await env.DB.prepare(
+    "SELECT hash, updated_at FROM install_health WHERE install_id = ?1"
+  ).bind(installId).first();
+  if (prev && prev.hash === hash &&
+      Date.parse(now) - Date.parse(prev.updated_at) < 6 * 3600 * 1000) return;
+  await env.DB.prepare(
+    `INSERT INTO install_health (install_id, updated_at, hash, ui_build,
+                                 integrity, integrity_bad, data)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+     ON CONFLICT(install_id) DO UPDATE SET
+       updated_at = excluded.updated_at, hash = excluded.hash,
+       ui_build = excluded.ui_build, integrity = excluded.integrity,
+       integrity_bad = excluded.integrity_bad, data = excluded.data`
+  ).bind(installId, now, hash, str(health.ui_build, 40) || "",
+         str(health.integrity, 12) || "", num(health.integrity_bad), data).run();
+}
+
+function opsRows(env, installId, ops, now) {
+  const stmts = [];
+  if (!Array.isArray(ops)) return stmts;
+  for (const o of ops.slice(0, 20)) {
+    if (!o || !OPS_KINDS.has(o.kind)) continue;
+    const ts = typeof o.ts === "number" ? new Date(o.ts * 1000).toISOString() : now;
+    let detail = null;
+    if (o.detail && typeof o.detail === "object") {
+      detail = JSON.stringify(o.detail).slice(0, 300);
+    }
+    stmts.push(env.DB.prepare(
+      `INSERT INTO ops_events (install_id, ts, day, kind, team_id, user_id, role, ok, detail)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`
+    ).bind(installId, ts, ts.slice(0, 10), str(o.kind, 40), str(o.team_id, 64),
+           str(o.user_id, 64), str(o.role, 20), o.ok === false ? 0 : 1, detail));
+  }
+  return stmts;
+}
+
+/* One bounded purge a day, claimed first so two hellos cannot both run it. */
+async function maybePurge(env, now) {
+  const today = now.slice(0, 10);
+  const row = await env.DB.prepare(
+    "SELECT value FROM config WHERE key = 'last_purge'").first();
+  if (row && row.value === today) return;
+  await env.DB.prepare(
+    `INSERT INTO config (key, value, updated_at) VALUES ('last_purge', ?1, ?2)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).bind(today, now).run();
+  const ago = (d) => new Date(Date.parse(now) - d * 86400000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare(
+      "DELETE FROM ops_events WHERE id IN (SELECT id FROM ops_events WHERE day < ?1 LIMIT 3000)"
+    ).bind(ago(RETENTION_DAYS.ops).slice(0, 10)),
+    env.DB.prepare(
+      "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE day < ?1 LIMIT 3000)"
+    ).bind(ago(RETENTION_DAYS.events).slice(0, 10)),
+    env.DB.prepare("DELETE FROM reset_requests WHERE created_at < ?1")
+      .bind(ago(RETENTION_DAYS.resets)),
+  ]);
+}
+
+/* ---- what needs a person's attention, worked out from the rows ----
+ *
+ * Every alert is one plain sentence and says which FRONT it belongs to:
+ *   [app] the program, the PC or its network
+ *   [AI]  a model job that failed while the program itself was fine
+ * The first error (or warning) is the one-line headline of a PC. */
+
+function buildAlerts(m, h, agg, latest, nowMs) {
+  const A = [];
+  const add = (level, front, code, text) => A.push({ level, front, code, text });
+  const seen = Date.parse(m.last_seen || "");
+  if (m.status && m.status !== "active")
+    add("warn", "app", "machine_" + m.status, "This machine is " + m.status + ".");
+  if (!isNaN(seen) && nowMs - seen > 2 * 86400000)
+    add("warn", "app", "quiet", "No contact for over two days.");
+  if (latest && m.app_version && m.app_version !== latest)
+    add("info", "app", "old_version", "Runs " + m.app_version + "; latest released is " + latest + ".");
+  if (h) {
+    if (h.integrity === "bad")
+      add("error", "app", "integrity", (h.integrity_bad || "Some") +
+          " installed file(s) differ from the shipped build" +
+          (h.integrity_files && h.integrity_files.length
+            ? ": " + h.integrity_files.slice(0, 3).join(", ") : "") + ".");
+    if (h.ui_build && h.v && !String(h.ui_build).startsWith(h.v))
+      add("error", "app", "ui_build", "The screen files on disk (" + h.ui_build +
+          ") do not match the app version " + h.v + ".");
+    const inst = h.install || {};
+    if (inst.stale === true)
+      add("error", "app", "stale_process", "The files on disk are newer than the running program: " +
+          "the OLD version is still running. Restart the app.");
+    if (Array.isArray(inst.others) && inst.others.length)
+      add("info", "app", "other_installs", "Other ParaIQ folder(s) on this PC: " +
+          inst.others.slice(0, 3).join(", ") + ". The shortcut may start one of those.");
+    const us = h.ui_seen || {};
+    if ((us.legacy || 0) + (us.other || 0) > 0)
+      add("info", "app", "old_screen", "A browser showed an older screen recently (" +
+          ((us.legacy || 0) + (us.other || 0)) + "). It refreshes by itself the next time it loads.");
+    if (h.key && h.key !== "ok") add("error", "app", "key", "Model key: " + h.key + ".");
+    if (h.res && h.res.ok === false) add("error", "app", "res", "The app cannot fetch its remote resources.");
+    if (h.lease && h.lease !== "active") add("error", "app", "lease", "Licence lease: " + h.lease + ".");
+    const net = h.net || {};
+    if (net.ai_ok === false)
+      add("error", "app", "net_ai", "This PC cannot reach the model service" +
+          (net.ai_err ? " (" + net.ai_err + ")" : "") + ".");
+    if (net.worker_ok === false)
+      add("error", "app", "net_worker", "This PC cannot reach the control plane" +
+          (net.worker_err ? " (" + net.worker_err + ")" : "") + ".");
+    if (net.tls_inspected) add("info", "app", "tls", "HTTPS appears to be inspected by a network device" +
+        (net.tls_issuer ? " (" + net.tls_issuer + ")" : "") + ".");
+    if (Math.abs(h.clock_skew_s || 0) > 300)
+      add("warn", "app", "clock", "PC clock is " + Math.round((h.clock_skew_s || 0) / 60) + " min off.");
+    const o = h.office || {};
+    if (o.word === false || o.excel === false || o.powerpoint === false)
+      add("warn", "app", "office", "Office cannot be driven for: " +
+          ["word", "excel", "powerpoint"].filter((k) => o[k] === false).join(", ") + ".");
+    if (h.disk_free_gb !== undefined && h.disk_free_gb !== null && h.disk_free_gb < 5)
+      add("warn", "app", "disk", "Only " + h.disk_free_gb + " GB free on the data drive.");
+  }
+  if (agg.app_problems_24h > 0)
+    add("warn", "app", "app_problems", agg.app_problems_24h + " program problem(s) in 24 h" +
+        (agg.last_app_problem ? ": " + agg.last_app_problem : "") + ".");
+  if (agg.ai_failed_24h > 0)
+    add("warn", "AI", "ai_failed", agg.ai_failed_24h + " failed model job(s) in 24 h" +
+        (agg.last_ai_failure ? ": " + agg.last_ai_failure : "") + ".");
+  if (agg.cutoff_7d > 0)
+    add("warn", "AI", "cutoff", agg.cutoff_7d + " run(s) in 7 days stopped at the output limit.");
+  if (agg.thin_7d > 0)
+    add("info", "AI", "thin", agg.thin_7d + " run(s) in 7 days came back with almost no reasoning.");
+  if (agg.reset_pending > 0)
+    add("error", "app", "reset", "The firm owner is asking for a password reset. Open Resets.");
+  return A;
+}
+
+
+/* One order as the panel shows it: a waiting order whose time has passed reads "expired". */
+function removalView(x, nowIso) {
+  let status = x.status;
+  if (status === "pending" && x.expires_at && x.expires_at < nowIso) status = "expired";
+  return { id: x.id, fingerprint: x.fingerprint, hostname: x.hostname, firm: x.firm, kind: x.kind,
+           status, created_at: x.created_at, created_by: x.created_by, expires_at: x.expires_at,
+           seen_at: x.seen_at || null, done_at: x.done_at || null };
+}
+
+/* ---- the admin side: all D1, no KV, few queries ---- */
+
+async function pcAdmin(request, env, path) {
+  const known = ["/admin/pcs", "/admin/pc", "/admin/resets", "/admin/resets/decide",
+                 "/admin/terms", "/admin/removal", "/admin/removals", "/admin/removal/cancel"];
+  if (!known.includes(path)) return null;
+  if (!env.DB) return json({ error: "control plane not configured" }, 503);
+  await ensureSchema(env);
+  const q = new URL(request.url).searchParams;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const day = (d) => new Date(now.getTime() - d * 86400000).toISOString().slice(0, 10);
+  const ago = (d) => new Date(now.getTime() - d * 86400000).toISOString();
+  const limit = (def, max) => Math.min(max, Math.max(1, Number(q.get("limit") || def)));
+  const parse = (s) => { try { return s ? JSON.parse(s) : null; } catch (e) { return null; } };
+
+  if (path === "/admin/pcs" && request.method === "GET") {
+    const [mach, health, runs, cut, thin, lastRun, lastFail, lastApp, appn, rel, pend, roster, rems] =
+      await env.DB.batch([
+      env.DB.prepare(
+        `SELECT m.fingerprint, m.licence_hash, m.install_id, m.hostname, m.os,
+                m.app_version, m.status, m.reason, m.first_seen, m.last_seen,
+                COALESCE(l.firm, m.firm, '') AS firm, COALESCE(l.status, '') AS licence_status
+           FROM machines m LEFT JOIN licences l ON l.licence_hash = m.licence_hash
+          ORDER BY m.last_seen DESC LIMIT 500`),
+      env.DB.prepare("SELECT install_id, updated_at, data FROM install_health"),
+      env.DB.prepare(
+        `SELECT install_id, COUNT(*) AS runs,
+                SUM(CASE WHEN ok = 0 AND IFNULL(error,'') <> 'cancelled' THEN 1 ELSE 0 END) AS failed
+           FROM events WHERE day >= ?1 AND event IN ('extraction.run','review.run','soa.chat','chat.message') GROUP BY install_id`
+      ).bind(day(1)),
+      env.DB.prepare(
+        `SELECT install_id, COUNT(*) AS n FROM events
+          WHERE day >= ?1 AND meta LIKE '%"finish":"length"%' GROUP BY install_id`
+      ).bind(day(7)),
+      env.DB.prepare(
+        `SELECT install_id, COUNT(*) AS n FROM events
+          WHERE day >= ?1 AND meta LIKE '%"thin":1%' GROUP BY install_id`
+      ).bind(day(7)),
+      env.DB.prepare(
+        `SELECT e.install_id, e.ts, e.event, e.ok, e.ms, e.model, e.error, e.meta FROM events e
+          WHERE e.id IN (SELECT MAX(id) FROM events WHERE day >= ?1
+                           AND event IN ('extraction.run','review.run','soa.chat','chat.message') GROUP BY install_id)`
+      ).bind(day(7)),
+      env.DB.prepare(
+        `SELECT e.install_id, e.ts, e.event, e.error, e.meta FROM events e
+          WHERE e.id IN (SELECT MAX(id) FROM events WHERE day >= ?1 AND ok = 0 AND IFNULL(error,'') <> 'cancelled'
+                           AND event IN ('extraction.run','review.run','soa.chat','chat.message') GROUP BY install_id)`
+      ).bind(day(7)),
+      env.DB.prepare(
+        `SELECT e.install_id, e.ts, e.event, e.error, e.meta FROM events e
+          WHERE e.id IN (SELECT MAX(id) FROM events WHERE day >= ?1 AND ok = 0 AND IFNULL(error,'') <> 'cancelled'
+                           AND event NOT IN ('extraction.run','review.run','soa.chat','chat.message') GROUP BY install_id)`
+      ).bind(day(7)),
+      env.DB.prepare(
+        `SELECT install_id, COUNT(*) AS n FROM events
+          WHERE day >= ?1 AND ok = 0 AND IFNULL(error,'') <> 'cancelled' AND event NOT IN ('extraction.run','review.run','soa.chat','chat.message') GROUP BY install_id`
+      ).bind(day(1)),
+      env.DB.prepare("SELECT app_version FROM release_channel WHERE id = 1"),
+      env.DB.prepare(
+        `SELECT install_id, COUNT(*) AS n FROM reset_requests
+          WHERE status = 'pending' AND expires_at > ?1 GROUP BY install_id`).bind(nowIso),
+      env.DB.prepare("SELECT install_id, user_id, name FROM roster_members"),
+      env.DB.prepare(
+        `SELECT fingerprint, id, kind, status, created_at, expires_at, seen_at, done_at
+           FROM removals WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 300`
+      ).bind(ago(60)),
+    ]);
+    const by = (r) => { const m = {}; for (const x of (r.results || [])) m[x.install_id] = x; return m; };
+    const H = by(health), R = by(runs), C = by(cut), T = by(thin), LR = by(lastRun),
+          LF = by(lastFail), LA = by(lastApp), AN = by(appn), P = by(pend);
+    const names = {};
+    for (const x of (roster.results || [])) names[x.install_id + "|" + x.user_id] = x.name;
+    const latest = rel.results && rel.results[0] ? rel.results[0].app_version : null;
+    const O = {};
+    for (const x of (rems.results || [])) if (!O[x.fingerprint]) O[x.fingerprint] = removalView(x, nowIso);
+    const rows = (mach.results || []).map((m) => {
+      const hr = H[m.install_id];
+      const h = hr ? parse(hr.data) : null;
+      const r = R[m.install_id] || {};
+      const lf = LF[m.install_id] || null, la = LA[m.install_id] || null;
+      const lfMeta = lf ? parse(lf.meta) || {} : {};
+      const laMeta = la ? parse(la.meta) || {} : {};
+      const agg = {
+        ai_failed_24h: r.failed || 0,
+        last_ai_failure: lf ? (lfMeta.cat ? lfMeta.cat + ": " : "") + String(lf.error || "").slice(0, 140) : "",
+        app_problems_24h: (AN[m.install_id] || {}).n || 0,
+        last_app_problem: la ? (laMeta.cat ? laMeta.cat + ": " : "") + String(la.error || "").slice(0, 140) : "",
+        cutoff_7d: (C[m.install_id] || {}).n || 0,
+        thin_7d: (T[m.install_id] || {}).n || 0,
+        reset_pending: (P[m.install_id] || {}).n || 0,
+      };
+      const alerts = buildAlerts(m, h, agg, latest, now.getTime());
+      const worst = alerts.find((a) => a.level === "error") || alerts.find((a) => a.level === "warn");
+      const signedIn = ((h && h.signed_in) || []).map((s) => ({
+        name: names[m.install_id + "|" + s.u] || "(unnamed user)", last_active: s.t || null }));
+      const lr = LR[m.install_id] || null;
+      return {
+        install_id: m.install_id, fingerprint: m.fingerprint, firm: m.firm,
+        hostname: m.hostname, os: m.os, app_version: m.app_version, status: m.status,
+        first_seen: m.first_seen, last_seen: m.last_seen, licence_status: m.licence_status,
+        health_at: hr ? hr.updated_at : null,
+        level: worst ? worst.level : "ok",
+        headline: worst ? "[" + worst.front + "] " + worst.text : "Working normally.",
+        alerts, signed_in: signedIn,
+        runs_24h: r.runs || 0, ai_failed_24h: agg.ai_failed_24h,
+        last_run: lr ? { at: lr.ts, event: lr.event, ok: !!lr.ok, ms: lr.ms, model: lr.model,
+                         stopped: lr.error === "cancelled" || (parse(lr.meta) || {}).cat === "cancelled" } : null,
+        removal: O[m.fingerprint] || null,
+        last_failure: lf ? { at: lf.ts, event: lf.event, error: lf.error, meta: lfMeta } : null,
+        last_problem: la ? { at: la.ts, event: la.event, error: la.error, meta: laMeta } : null,
+        reset_pending: agg.reset_pending,
+      };
+    });
+    return json({ ok: true, latest_version: latest, rows });
+  }
+
+  if (path === "/admin/pc" && request.method === "GET") {
+    const id = String(q.get("install_id") || "").slice(0, 64);
+    if (!id) return json({ error: "install_id is required" }, 400);
+    const [mach, health, evs, names] = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT m.fingerprint, m.install_id, m.hostname, m.os, m.app_version, m.status,
+                m.reason, m.first_seen, m.last_seen,
+                COALESCE(l.firm, m.firm, '') AS firm
+           FROM machines m LEFT JOIN licences l ON l.licence_hash = m.licence_hash
+          WHERE m.install_id = ?1 LIMIT 1`).bind(id),
+      env.DB.prepare("SELECT updated_at, data FROM install_health WHERE install_id = ?1").bind(id),
+      env.DB.prepare(
+        `SELECT id, ts, event, user_id, role, model, tokens_in, tokens_out, reasoning_tokens,
+                cached_tokens, ms, ok, error, kit_version, meta
+           FROM events WHERE install_id = ?1 AND event != 'telemetry.test'
+          ORDER BY id DESC LIMIT ?2`).bind(id, limit(60, 200)),
+      env.DB.prepare("SELECT user_id, name FROM roster_members WHERE install_id = ?1").bind(id),
+    ]);
+    const nm = {};
+    for (const x of (names.results || [])) nm[x.user_id] = x.name;
+    const hr = health.results && health.results[0] ? health.results[0] : null;
+    const rows = (evs.results || []).map((e) => ({
+      ...e, user: nm[e.user_id] || "", meta: parse(e.meta) || {} }));
+    return json({ ok: true, machine: (mach.results || [])[0] || null,
+                  health: hr ? parse(hr.data) : null, health_at: hr ? hr.updated_at : null,
+                  events: rows });
+  }
+
+  /* ---- removal orders: signed by the admin panel, carried out by the PC ----
+   * The Worker only stores and hands over what the panel signed. It cannot make an
+   * order (it never holds the signing key) and it does not check the signature: the PC
+   * does, against the public key built into it. */
+  if (path === "/admin/removal" && request.method === "POST") {
+    const b = await request.json().catch(() => ({}));
+    const fp = String(b.fingerprint || "").slice(0, 64);
+    const payload = String(b.payload || "");
+    const sig = String(b.sig || "");
+    if (!fp || !payload || !sig) return json({ error: "fingerprint, payload and sig are required" }, 400);
+    if (payload.length > 600 || sig.length > 200) return json({ error: "order too large" }, 400);
+    let o; try { o = JSON.parse(payload); } catch (e) { return json({ error: "payload is not JSON" }, 400); }
+    const nowS = Math.floor(now.getTime() / 1000);
+    if (!o || o.kind !== "remove") return json({ error: "only a removal order is supported" }, 400);
+    if (o.fp !== fp) return json({ error: "the order is for a different machine" }, 400);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(String(o.id || ""))) return json({ error: "bad order id" }, 400);
+    if (!(Number(o.exp) > nowS) || Number(o.exp) > nowS + 8 * 86400)
+      return json({ error: "the order must expire within the next 8 days" }, 400);
+    const m = await env.DB.prepare(
+      `SELECT m.fingerprint, m.licence_hash, m.install_id, m.hostname,
+              COALESCE(l.firm, m.firm, '') AS firm
+         FROM machines m LEFT JOIN licences l ON l.licence_hash = m.licence_hash
+        WHERE m.fingerprint = ?1`).bind(fp).first();
+    if (!m) return json({ error: "no such machine" }, 404);
+    const by = String(request.headers.get("x-actor") || "admin").slice(0, 40);
+    const expiresAt = new Date(Number(o.exp) * 1000).toISOString();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE removals SET status = 'superseded' WHERE fingerprint = ?1 AND status = 'pending'").bind(fp),
+      env.DB.prepare(
+        `INSERT INTO removals (id, fingerprint, install_id, licence_hash, hostname, firm, kind, payload, sig,
+                             status, created_at, created_by, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'remove', ?7, ?8, 'pending', ?9, ?10, ?11)`
+      ).bind(String(o.id), fp, m.install_id || "", m.licence_hash || "", m.hostname || "", m.firm || "",
+             payload, sig, nowIso, by, expiresAt),
+    ]);
+    return json({ ok: true, id: String(o.id), expires_at: expiresAt });
+  }
+
+  if (path === "/admin/removals" && request.method === "GET") {
+    const r = await env.DB.prepare(
+      `SELECT id, fingerprint, install_id, hostname, firm, kind, status, created_at, created_by,
+              expires_at, seen_at, done_at FROM removals ORDER BY created_at DESC LIMIT ?1`
+    ).bind(limit(40, 200)).all();
+    return json({ ok: true, rows: (r.results || []).map((x) => removalView(x, nowIso)) });
+  }
+
+  if (path === "/admin/removal/cancel" && request.method === "POST") {
+    const b = await request.json().catch(() => ({}));
+    const res = await env.DB.prepare(
+      "UPDATE removals SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'"
+    ).bind(String(b.id || "").slice(0, 64)).run();
+    const changed = res && res.meta ? res.meta.changes : 0;
+    if (!changed) return json({ error: "that order is no longer waiting (done, expired or unknown)" }, 409);
+    return json({ ok: true, status: "cancelled" });
+  }
+
+  if (path === "/admin/resets" && request.method === "GET") {
+    const r = await env.DB.prepare(
+      `SELECT r.id, r.install_id, r.hostname, r.code, r.status, r.created_at,
+              r.expires_at, r.decided_at, r.decided_by, r.used_at,
+              COALESCE(i.firm, '') AS firm
+         FROM reset_requests r LEFT JOIN installs i ON i.install_id = r.install_id
+        ORDER BY r.created_at DESC LIMIT ?1`).bind(limit(40, 200)).all();
+    const rows = (r.results || []).map((x) => ({
+      ...x,
+      status: (x.status === "pending" || x.status === "approved") && x.expires_at < nowIso
+        ? "expired" : x.status,
+    }));
+    return json({ ok: true, waiting: rows.filter((x) => x.status === "pending").length, rows });
+  }
+
+  if (path === "/admin/resets/decide" && request.method === "POST") {
+    const b = await request.json().catch(() => ({}));
+    const verdict = b.decision === "approve" ? "approved" : b.decision === "deny" ? "denied" : null;
+    if (!b.id || !verdict) return json({ error: "id and decision (approve or deny) are required" }, 400);
+    const by = String(request.headers.get("x-actor") || "admin").slice(0, 40);
+    const res = await env.DB.prepare(
+      `UPDATE reset_requests SET status = ?2, decided_at = ?3, decided_by = ?4
+        WHERE id = ?1 AND status = 'pending' AND expires_at > ?3`
+    ).bind(String(b.id).slice(0, 40), verdict, nowIso, by).run();
+    const changed = res && res.meta ? res.meta.changes : 0;
+    if (!changed) return json({ error: "that request is no longer waiting (expired, decided or unknown)" }, 409);
+    return json({ ok: true, status: verdict });
+  }
+
+  if (path === "/admin/terms" && request.method === "GET") {
+    const [cfg, acc] = await env.DB.batch([
+      env.DB.prepare(
+        "SELECT key, value, updated_at FROM config WHERE key IN ('terms_version', 'terms_title', 'terms_text', 'terms_by')"),
+      env.DB.prepare(
+        `SELECT json_extract(detail, '$.v') AS v, COUNT(*) AS accepted, COUNT(DISTINCT user_id) AS people
+           FROM ops_events WHERE kind = 'terms.accepted' GROUP BY v ORDER BY MAX(ts) DESC LIMIT 20`),
+    ]);
+    const t = {}; let at = null;
+    for (const x of (cfg.results || [])) { t[x.key] = x.value; if (x.key === "terms_text") at = x.updated_at; }
+    return json({ ok: true, version: t.terms_version || "", title: t.terms_title || "",
+                  text: t.terms_text || "", updated_at: at, updated_by: t.terms_by || "",
+                  accepted: acc.results || [] });
+  }
+
+  if (path === "/admin/terms" && request.method === "POST") {
+    const b = await request.json().catch(() => ({}));
+    const text = String(b.text || "").replace(/\r\n/g, "\n").trim();
+    const title = String(b.title || "Terms of use").trim().slice(0, 120);
+    if (text.length < 200) return json({ error: "the terms are too short to be a real text (200 characters minimum)" }, 400);
+    if (text.length > 60000) return json({ error: "the terms are too long (60,000 characters maximum)" }, 400);
+    const cur = await env.DB.prepare("SELECT value FROM config WHERE key = 'terms_version'").first();
+    const prev = cur ? String(cur.value || "") : "";
+    // A new version makes every user accept again. Leaving "bump" off saves a
+    // typo fix without asking a whole office to click through it twice.
+    const bump = b.bump !== false || !prev;
+    const version = bump ? String((parseInt(prev, 10) || 0) + 1) : prev;
+    const by = String(request.headers.get("x-actor") || "admin").slice(0, 40);
+    const put = (k, v) => env.DB.prepare(
+      `INSERT INTO config (key, value, updated_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).bind(k, v, nowIso);
+    await env.DB.batch([put("terms_text", text), put("terms_title", title),
+                        put("terms_by", by), put("terms_version", version)]);
+    return json({ ok: true, version, bumped: bump });
+  }
+
+  return null;
+}
+
 const ADMIN_PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Kit service &mdash; status</title><style>

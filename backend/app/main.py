@@ -13,11 +13,17 @@ warnings.filterwarnings(
 
 import logging
 
-from fastapi import FastAPI, HTTPException
+# The rotating file log goes in before anything else logs, so start-up problems
+# are in it too. Never raises.
+from app.core import logsetup as _logsetup
+_logsetup.install()
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core import settings as _settings
 from app.core.settings import BASE_DIR
+from app.version import APP_VERSION
 
 from app.routers.api import api
 from app.routers.auth import auth_router
@@ -28,7 +34,11 @@ from app.routers.models import models_router
 from app.routers.settings import settings_router
 from app.routers.backup import backup_router
 from app.routers.usage import usage_router
+from app.routers.pets import pets_router
 from app.routers.activation import activation_router
+from app.routers.fleet import fleet_router
+from app.routers.recovery import recovery_router
+from app.services.fleet_http import FleetMiddleware
 
 app = FastAPI(title="Paraplanner Platform API", version="0.3.0")
 
@@ -56,6 +66,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Outermost of ours: it sees every request, records server faults, and notes
+# which screen build each browser is running. Plain ASGI so streaming is untouched.
+app.add_middleware(FleetMiddleware)
+
+app.include_router(fleet_router)       # /api/build, /api/client-error
+app.include_router(recovery_router)    # forgotten password/user ID, terms, copyright notice
 app.include_router(auth_router)
 app.include_router(api)
 app.include_router(extraction_router)
@@ -65,6 +81,7 @@ app.include_router(models_router)      # model list, live catalog check, probe
 app.include_router(settings_router)    # owner-only settings page (keys, licence)
 app.include_router(backup_router)      # backups, and every delete (owner only)
 app.include_router(usage_router)       # firm / team / member usage, named
+app.include_router(pets_router)        # desktop pets: settings + the overlay's feed
 app.include_router(activation_router)  # licence activation — works before signup
 
 
@@ -78,6 +95,13 @@ def _init_control_db():
     # Expired rows are harmless but accumulate forever on a host that runs for
     # months; clearing them at boot keeps the sessions table honest.
     auth.purge_expired_sessions()
+
+
+@app.on_event("startup")
+def _record_start():
+    """Check the install against its manifest before the first check-in is sent."""
+    from app.services import fleet
+    fleet.on_startup()
 
 
 @app.on_event("startup")
@@ -95,6 +119,11 @@ def _start_telemetry():
     # stays open for the whole grace period.
     from app.services import lease
     lease.start()
+
+    # Polls for a signed removal order. Harmless on a channel with no
+    # removal_pubkey set — see services/removal.py for why it still starts.
+    from app.services import removal
+    removal.start()
 
 
 @app.on_event("startup")
@@ -115,7 +144,11 @@ def _warn_if_data_left_behind():
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # `version` lets the update service prove the NEW code is the code answering
+    # (an old process that is still running would report the old version here).
+    from app.services import fleet
+    return {"status": "ok", "version": APP_VERSION, "ui_build": fleet.ui_build(),
+            "started_at": int(fleet.START_TIME)}
 
 
 @app.get("/config")
@@ -160,25 +193,8 @@ import atexit as _atexit
 _atexit.register(_close_office)
 
 
-@app.get("/health/telemetry")
-def health_telemetry():
-    """Is usage reporting working, and if not, WHICH link is broken?
-
-    This used to answer only `enabled: true/false`. That was not enough to act
-    on: reporting has five separate ways to produce an empty dashboard — no
-    control URL, no licence key, nothing that reports having been run, a
-    rejected key, a Worker with no database bound — and they all looked
-    identical from here. `diagnose()` names each one and says which failed.
-
-    Still reports what WOULD be sent, so the promise that no client data leaves
-    the machine stays inspectable rather than something to be taken on trust.
-    """
-    from app.services import telemetry
-    return telemetry.diagnose()
-
-
-@app.get("/health/kits")
-def health_kits():
+@app.get("/health/res")
+def health_res():
     """Is the kit service reachable and is this licence accepted?
 
     Per-kit rather than one boolean: a service that is up but missing the SoA
@@ -186,19 +202,8 @@ def health_kits():
     phone calls. Returns versions too, which is what a support conversation
     actually needs to start from.
     """
-    from app.services import kit_client
-    return kit_client.service_health()
-
-
-@app.get("/health/kits/verify")
-def health_kits_verify():
-    """Is the kit the API serves byte-identical to the files in app/kits/?
-
-    Exists so "the kit changed when it moved to the API" is a question with an
-    answer rather than a suspicion. Bypasses every cache and compares bytes.
-    """
-    from app.services import kit_client
-    return kit_client.verify_against_local()
+    from app.services import res_client
+    return res_client.service_health()
 
 
 @app.get("/health/conversion")
@@ -233,11 +238,63 @@ def health_conversion():
 
 _FRONTEND = BASE_DIR.parent / "frontend" / "dist"
 
-if _FRONTEND.is_dir():
-    from fastapi.responses import FileResponse
-    from fastapi.staticfiles import StaticFiles
+# HOW THE BROWSER IS TOLD WHAT IT MAY KEEP.
+#
+# Without any Cache-Control, Starlette sends only Last-Modified and an ETag, and
+# a browser is then ALLOWED to decide for itself how long to reuse the page
+# without asking ("heuristic freshness", a fraction of the file's age). A page
+# built months ago can be reused for days. So an update installed on the host
+# could be invisible in a browser that had simply been told nothing: the server
+# said 0.7.13, the screen was the old one, and both were telling the truth.
+#
+#   index.html and every non-hashed file  -> no-cache: ALWAYS ask the server, and
+#                                            the ETag makes "nothing changed" a
+#                                            tiny 304 reply
+#   /assets/<name>-<hash>.js|css          -> immutable for a year: the file name
+#                                            changes whenever the content does,
+#                                            so it can never go stale
+_REVALIDATE = {"Cache-Control": "no-cache, must-revalidate"}
+_IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
 
-    app.mount("/assets", StaticFiles(directory=_FRONTEND / "assets"), name="assets")
+if _FRONTEND.is_dir():
+    from fastapi.responses import FileResponse, Response
+    from fastapi.staticfiles import StaticFiles
+    # Starlette's own exception class: StaticFiles raises THAT one for a missing
+    # file, and FastAPI's HTTPException is a subclass of it, not the other way.
+    from starlette.exceptions import HTTPException as _StarletteHTTPException
+
+    class _Assets(StaticFiles):
+        """/assets, with long-lived caching, and a way out for a stale page.
+
+        A page cached from an older build asks for assets whose hashed names no
+        longer exist. A bare 404 leaves a blank screen the person can do nothing
+        about. For a missing .js file we instead return a tiny script that
+        reloads the page ONCE with a cache-busting query string, which makes the
+        browser fetch the current index.html and with it the current assets.
+        """
+
+        async def get_response(self, path, scope):
+            try:
+                resp = await super().get_response(path, scope)
+            except _StarletteHTTPException as exc:
+                if exc.status_code == 404 and path.endswith((".js", ".mjs")):
+                    return Response(_HEAL_JS, media_type="application/javascript",
+                                    headers={"Cache-Control": "no-store"})
+                raise
+            if resp.status_code == 404 and path.endswith((".js", ".mjs")):
+                return Response(_HEAL_JS, media_type="application/javascript",
+                                headers={"Cache-Control": "no-store"})
+            if resp.status_code in (200, 304):
+                resp.headers["Cache-Control"] = _IMMUTABLE["Cache-Control"]
+            return resp
+
+    # Guarded by sessionStorage, so a genuinely broken install cannot loop.
+    _HEAL_JS = """try{var k='pp_heal',n=Number(sessionStorage.getItem(k)||0);
+if(n<2){sessionStorage.setItem(k,String(n+1));
+location.replace('/?ui='+Date.now());}}catch(e){}
+"""
+
+    app.mount("/assets", _Assets(directory=_FRONTEND / "assets"), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa(full_path: str):
@@ -252,5 +309,5 @@ if _FRONTEND.is_dir():
             raise HTTPException(404, "not found")
         candidate = _FRONTEND / full_path
         if full_path and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(_FRONTEND / "index.html")
+            return FileResponse(candidate, headers=_REVALIDATE)
+        return FileResponse(_FRONTEND / "index.html", headers=_REVALIDATE)

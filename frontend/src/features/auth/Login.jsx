@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../../api/client";
 import "./auth.css";
 import Orin from "../../components/Orin";
+import Forgot from "./Forgot";
 
 /**
  * The gate. Shows signup on a brand-new install and login on every other.
@@ -18,6 +19,8 @@ export default function Login({ needsSetup, firm, onSignedIn }) {
   const [displayName, setDisplayName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // "signin" or "forgot": forgotten password / user ID is a screen of its own.
+  const [mode, setMode] = useState("signin");
 
   useEffect(() => { setError(""); }, [needsSetup]);
 
@@ -47,6 +50,13 @@ export default function Login({ needsSetup, firm, onSignedIn }) {
       setBusy(false);
     }
   };
+
+  if (mode === "forgot" && !needsSetup) {
+    return (
+      <Forgot onBack={() => setMode("signin")}
+              onDone={(name) => { if (name) setUsername(name); setPassword(""); setMode("signin"); }} />
+    );
+  }
 
   return (
     <div className="auth-page">
@@ -92,6 +102,14 @@ export default function Login({ needsSetup, firm, onSignedIn }) {
         <button type="submit" disabled={busy}>
           {busy ? "Please wait…" : needsSetup ? "Create owner account" : "Sign in"}
         </button>
+
+        {!needsSetup && (
+          <div className="auth-foot">
+            <button type="button" className="auth-link" onClick={() => setMode("forgot")}>
+              Forgot your password or user ID?
+            </button>
+          </div>
+        )}
 
         {needsSetup && (
           <p className="auth-foot">

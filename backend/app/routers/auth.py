@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from typing import Optional
 
 from app.services import auth
+from app.services import legal as _legal
 from app.storage import db
 
 log = logging.getLogger("paraplanner.auth")
@@ -67,6 +68,8 @@ def current_user(pp_session: Optional[str] = Cookie(default=None, alias=COOKIE_N
         raise HTTPException(403, _lease.lock_message(),
                             headers={"X-ParaIQ-Locked": "1"})
 
+    from app.services import fleet as _fleet
+    _fleet.touch(user.user_id)
     return user
 
 
@@ -114,6 +117,11 @@ class PasswordBody(BaseModel):
     password: str
 
 
+class OwnPasswordBody(BaseModel):
+    current_password: str
+    new_password: str
+
+
 # --------------------------------------------------------------------------- #
 # Routes
 # --------------------------------------------------------------------------- #
@@ -145,6 +153,14 @@ def state(pp_session: Optional[str] = Cookie(default=None, alias=COOKIE_NAME)):
         "channel": _channel.current().channel,
         "channel_label": _channel.current().label,
         "signed_in": user is not None,
+        # SHOWN ON EVERY SCREEN, SIGNED IN OR NOT: who owns this software.
+        "copyright": _legal.copyright_line(),
+        # True while the password in use is a temporary one an owner or team
+        # admin set; the screen holds the person at "choose your own".
+        "must_change_password": bool(user and user.must_change),
+        # The terms in force and whether THIS person has accepted that version.
+        # None before sign-in: acceptance belongs to a person, not to a PC.
+        "terms": None if user is None else _legal.status_for(user.user_id),
         "user": None if user is None else {
             "user_id": user.user_id, "username": user.username,
             "display_name": user.display_name, "role": user.role,
@@ -228,7 +244,7 @@ def signup(body: SignupBody, response: Response):
 
 
 @auth_router.post("/login")
-def login(body: LoginBody, response: Response):
+def login(body: LoginBody, response: Response, request: Request):
     token = auth.login(body.username, body.password)
     if token is None:
         # One message for a wrong name and a wrong password. Telling them apart
@@ -236,9 +252,10 @@ def login(body: LoginBody, response: Response):
         raise HTTPException(401, "incorrect username or password")
     _set_cookie(response, token)
     user = auth.user_for_token(token)
-    return {"ok": True, "user": {"username": user.username, "role": user.role,
-                                 "display_name": user.display_name,
-                                 "team_id": user.team_id}}
+    return {"ok": True, "must_change_password": user.must_change,
+            "user": {"username": user.username, "role": user.role,
+                     "display_name": user.display_name,
+                     "team_id": user.team_id}}
 
 
 @auth_router.post("/logout")
@@ -421,8 +438,25 @@ def post_password(user_id: str, body: PasswordBody,
             raise HTTPException(404, "no such user")
         if not user.is_owner and target.team_id != user.team_id:
             raise HTTPException(403, "that user is not in your team")
+    # A password somebody ELSE chose is temporary: the person must replace it
+    # with their own before the app opens. Your own is never temporary.
+    other = user_id != user.user_id
     try:
-        auth.set_password(user_id, body.password)
+        auth.set_password(user_id, body.password, must_change=other)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "temporary": other}
+
+
+@auth_router.post("/password/change")
+def change_own_password(body: OwnPasswordBody,
+                        pp_session: Optional[str] = Cookie(default=None, alias=COOKIE_NAME),
+                        user: auth.User = Depends(current_user)):
+    """Choose your own password. Needs the one you have now (a temporary one, if
+    that is what an owner gave you). Keeps this session; ends your others."""
+    try:
+        auth.change_own_password(user.user_id, body.current_password,
+                                 body.new_password, keep_token=pp_session)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True}

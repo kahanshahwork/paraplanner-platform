@@ -23,7 +23,7 @@ Three states, and the difference between the last two is the whole point:
                    feature exists to prevent.
 """
 from typing import Optional
-from fastapi import Depends, APIRouter, UploadFile, File, HTTPException, Form
+from fastapi import Depends, APIRouter, UploadFile, File, HTTPException, Form, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pathlib import Path
@@ -60,16 +60,18 @@ from app.storage.repositories import ExtractionRepo, CaseRepo, CCMRepo
 from app.storage import paths
 from app.services.render_layer import render, upload_name_of, discard_prepared, LOOSE_GROUP
 from app.services import upload_edit
+from app.services import run_instruction
 from app.services.extraction import run_extraction
 from app.core.config import DEFAULT_EXTRACTION_MODEL, DEFAULT_FIRM
 from app.services import task_models as _tm
 from app.services import telemetry
 from app.services import cancel
+from app.services import activity   # the desktop pets: what is running, how it ended
 import time as _time
 from datetime import datetime, timezone
 
 
-def _kit_stamp(kit: str) -> dict:
+def _res_stamp(res: str) -> dict:
     """Which kit produced this record. Goes onto every artefact.
 
     "WHICH KIT WROTE THIS ADVICE" IS THE FIRST QUESTION IN A COMPLIANCE REVIEW.
@@ -83,14 +85,14 @@ def _kit_stamp(kit: str) -> dict:
     a working stamp rather than implying a version it cannot vouch for.
     """
     try:
-        from app.services import kit_client
-        meta = kit_client.kit_meta(kit)
-        return {"kit": kit,
-                "kit_version": meta.get("version"),
-                "kit_sha256": meta.get("sha256"),
-                "kit_source": meta.get("source")}
+        from app.services import res_client
+        meta = res_client.res_meta(res)
+        return {"resource": res,
+                "res_version": meta.get("version"),
+                "res_sha256": meta.get("sha256"),
+                "res_source": meta.get("source")}
     except Exception as exc:                        # noqa: BLE001
-        return {"kit": kit, "kit_version": None, "kit_error": str(exc)[:200]}
+        return {"resource": res, "res_version": None, "res_error": str(exc)[:200]}
 
 extraction_router = APIRouter(prefix="/api", tags=["extraction"])
 
@@ -524,7 +526,7 @@ def _finish_prepare(team_id: str, client_id: str, case_id: str, rendered, mode: 
 
 
 @extraction_router.get("/clients/{client_id}/cases/{case_id}/prepare/stream")
-def prepare_stream(client_id: str, case_id: str, mode: str = "add", run_id: Optional[str] = None,
+def prepare_stream(client_id: str, case_id: str, request: Request, mode: str = "add", run_id: Optional[str] = None,
                    user=Depends(current_user), team: Optional[str] = None):
     """Prepare the documents, reporting each file as it is converted.
 
@@ -545,6 +547,7 @@ def prepare_stream(client_id: str, case_id: str, mode: str = "add", run_id: Opti
     import threading as _threading
 
     key = (client_id, case_id)
+    _here = activity.request_is_local(request)     # for the desktop pet
     # Busy is checked BEFORE anything is touched: it used to wipe the output
     # first, so a second request destroyed the first one's work and was then
     # told the case was busy.
@@ -561,6 +564,8 @@ def prepare_stream(client_id: str, case_id: str, mode: str = "add", run_id: Opti
         yield "retry: 86400000\n\n"
         _PREPARING.add(key)
         token = cancel.begin(run_id, user.user_id, "Prepare")
+        pet = activity.start(user.user_id, "Prepare", team_id=team_id, client_id=client_id,
+                             case_id=case_id, local=_here)
         events: "_queue.Queue[dict | None]" = _queue.Queue()
         box = {}
         started = _time.time()
@@ -589,11 +594,19 @@ def prepare_stream(client_id: str, case_id: str, mode: str = "add", run_id: Opti
                 yield f"data: {_json.dumps({'type': 'error', 'error': box['error']})}\n\n"
             else:
                 manifest = _finish_prepare(team_id, client_id, case_id, box["result"], mode=mode)
-                _seen.update(ok=True)
+                _rows = list(getattr(box["result"], "manifest", None) or [])
+                _failed = [r for r in _rows if r.get("outcome") == "failed"]
+                _seen.update(ok=not _failed, docs=len(_rows),
+                             error=(f"{len(_failed)} of {len(_rows)} document(s) did not convert: "
+                                    + "; ".join(str(r.get("error") or "")[:120]
+                                                for r in _failed[:3])) if _failed else None)
                 yield f"data: {_json.dumps({'type': 'complete', 'manifest': manifest, 'cancelled': bool(box['result'].cancelled)})}\n\n"
         finally:
             _PREPARING.discard(key)
             cancel.end(run_id)
+            _res = box.get("result")
+            activity.finish(pet, "failed" if "error" in box else
+                            "stopped" if (_res is None or getattr(_res, "cancelled", False)) else "done")
             # DOCUMENT CONVERSION IS THE MOST LIKELY THING TO FAIL ON A FIRM'S
             # MACHINE — it depends on their Office install, and the COM path has
             # never run outside a developer's Windows. It reported nothing, so a
@@ -607,6 +620,7 @@ def prepare_stream(client_id: str, case_id: str, mode: str = "add", run_id: Opti
                 ok=_seen.get("ok", False),
                 error=_seen.get("error") if _seen else
                       "the stream ended before preparation finished",
+                meta={"docs": _seen["docs"]} if "docs" in _seen else None,
             )
             yield f"data: {_json.dumps({'type': 'end'})}\n\n"
 
@@ -790,7 +804,10 @@ def extract(client_id: str, case_id: str, model_id: str = Form(None),
         # model and the reasoning effort are decided on the control panel. The
         # form fields are still accepted so an older cached page does not 422,
         # but their values go nowhere.
-        model_id = _tm.model_for(_tm.EXTRACTION, DEFAULT_EXTRACTION_MODEL)
+        try:
+            model_id = _tm.require_model(_tm.EXTRACTION, DEFAULT_EXTRACTION_MODEL)
+        except _tm.NotAssigned as exc:
+            raise HTTPException(503, str(exc))
         reasoning_effort = _tm.effort_for(_tm.EXTRACTION)
         outcome = run_extraction(rendered, model_id=model_id,
                                  reasoning_effort=reasoning_effort)
@@ -798,7 +815,7 @@ def extract(client_id: str, case_id: str, model_id: str = Form(None),
         if tmp:
             _safe_rmtree(tmp)
 
-    stamp = _kit_stamp("comprehension")
+    stamp = _res_stamp("comprehension")
     record = {
         "ok": outcome.ok,
         "model_id": outcome.model_id,
@@ -833,7 +850,8 @@ def extract(client_id: str, case_id: str, model_id: str = Form(None),
         cached_tokens=outcome.cached_tokens,
         ms=int((_time.time() - started) * 1000),
         ok=outcome.ok, error=outcome.error,
-        kit_version=stamp.get("kit_version"),
+        res_version=stamp.get("res_version"),
+        meta=outcome.run_meta,
     )
 
     if not outcome.ok:
@@ -852,10 +870,18 @@ def extract(client_id: str, case_id: str, model_id: str = Form(None),
     }
 
 
+def _with_prepare(meta, seen: dict):
+    """The run's details plus how long preparing took, when known."""
+    out = dict(meta or {})
+    if seen.get("prepare_ms") is not None:
+        out["prepare_ms"] = seen["prepare_ms"]
+    return out or None
+
+
 @extraction_router.get("/clients/{client_id}/cases/{case_id}/extract-stream")
-def extract_stream(client_id: str, case_id: str, model_id: str = None,
+def extract_stream(client_id: str, case_id: str, request: Request, model_id: str = None,
                    reasoning_effort: str | None = None, run_id: str | None = None,
-                   mode: str = "fresh",
+                   mode: str = "fresh", instruction: str | None = None,
                    user=Depends(current_user), team: Optional[str] = None):
     """Server-Sent Events stream of the extraction. Renders uploads, streams the
     model's output live to the browser, then persists the draft CCM + tokens.
@@ -881,6 +907,13 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
     # behaves as a fresh one.
     if mode not in ("fresh", "add"):
         raise HTTPException(400, "mode must be 'fresh' or 'add'")
+    # THE ADVISER'S OWN NOTE FOR THIS RUN, if they wrote one. Checked here, before
+    # the stream opens, so a note that is too long comes back as a message the
+    # screen can show rather than a run that quietly sent something shorter.
+    try:
+        note = run_instruction.clean(instruction)
+    except run_instruction.TooLong as exc:
+        raise HTTPException(400, str(exc))
     base_ccm, base_info = (None, None)
     if mode == "add":
         base_ccm, base_info = _current_picture(team_id, client_id, case_id)
@@ -900,6 +933,8 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
     read_ids = list(selected) if selected is not None else \
         _selectable_ids(_disk.read_json(_manifest_path(team_id, client_id, case_id)))
 
+    _here = activity.request_is_local(request)     # for the desktop pet
+
     def event_gen():
         # Outcome collected as the stream runs and reported ONCE from the
         # finally below, mirroring the pattern in readiness.py. It matters here:
@@ -907,9 +942,10 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
         # token spent up to that point, and an unreported expensive run is
         # exactly the gap that made the dashboard's totals fiction.
         _seen: dict = {}
+        model_id = None
         started = _time.time()
         token = cancel.begin(run_id, user.user_id, "Extraction")
-        stamp = _kit_stamp("comprehension")
+        stamp = _res_stamp("comprehension")
         CaseRepo(team_id).update(client_id, case_id, {"status": "extracting"})
         yield _sse({"type": "status", "stage": "preparing", "message": "Preparing documents…"})
 
@@ -918,6 +954,9 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
         rendered = _rendered_from_prepared(team_id, 
             client_id, case_id, disk.read_json(_manifest_path(team_id, client_id, case_id)))
         tmp = tempfile.mkdtemp() if rendered is None else None
+        # The pet starts here, just before the try whose finally ends it.
+        pet = activity.start(user.user_id, "Extraction", team_id=team_id, client_id=client_id,
+                             case_id=case_id, local=_here)
         try:
             if rendered is None:
                 rendered = render(up, Path(tmp))
@@ -932,12 +971,24 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
                     return
             # ASSIGNED HERE TOO. The streaming route takes its model as a query
             # parameter, which is even easier to edit than a form field.
-            model_id = _tm.model_for(_tm.EXTRACTION, DEFAULT_EXTRACTION_MODEL)
+            try:
+                model_id = _tm.require_model(_tm.EXTRACTION, DEFAULT_EXTRACTION_MODEL)
+            except _tm.NotAssigned as exc:
+                CaseRepo(team_id).update(client_id, case_id, {"status": "created"})
+                _seen.update(ok=False, error=str(exc), meta={"front": "AI", "cat": "route"})
+                yield _sse({"type": "error", "error": str(exc)})
+                return
             reasoning_effort = _tm.effort_for(_tm.EXTRACTION)
             final = None
+            failure = None
             for ev in stream_extraction(rendered, model_id=model_id,
                                         reasoning_effort=reasoning_effort,
-                                        base_ccm=base_ccm):
+                                        base_ccm=base_ccm, instruction=note):
+                if ev["type"] == "status" and ev.get("stage") == "reading" \
+                        and "prepare_ms" not in _seen:
+                    _seen["prepare_ms"] = int((_time.time() - started) * 1000)
+                elif ev["type"] == "error":
+                    failure = ev
                 # Between chunks — the only point the loop is not blocked
                 # inside the provider call. The case goes back to its previous
                 # status so a stopped extraction does not leave it stuck
@@ -965,25 +1016,34 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
                           "files_read": final["files_read"], "draft_ccm": final["ccm"],
                           "output_checks": final.get("output_checks", []),
                           "mode": mode, "base": base_info,
+                          "instruction": note,
                           "read_ids": read_ids,
                           "merge_report": final.get("merge_report"),
                           "tables_report": final.get("tables_report"),
                           "raw_text": "", **stamp}
                 ExtractionRepo(team_id).save_result(client_id, case_id, record)
                 _seen.update(ok=True, model=final["model_id"],
-                             tokens_in=final["tokens_in"], tokens_out=final["tokens_out"])
+                             tokens_in=final["tokens_in"], tokens_out=final["tokens_out"],
+                             reasoning_tokens=final.get("reasoning_tokens", 0),
+                             cached_tokens=final.get("cached_tokens", 0),
+                             meta=_with_prepare(final.get("run_meta"), _seen))
             else:
-                err = (final or {}).get("error", "extraction failed")
-                record = {"ok": False, "model_id": model_id, "tokens_in": (final or {}).get("tokens_in", 0),
-                          "tokens_out": (final or {}).get("tokens_out", 0), "error": err,
+                src = final or failure or {}
+                err = src.get("error", "extraction failed")
+                record = {"ok": False, "model_id": model_id, "tokens_in": src.get("tokens_in", 0),
+                          "tokens_out": src.get("tokens_out", 0), "error": err,
                           "render_notes": [], "files_read": [f.name for f in rendered.files],
-                          "draft_ccm": None, "raw_text": (final or {}).get("raw_text", ""),
-                          "mode": mode, "base": base_info, "read_ids": read_ids, **stamp}
+                          "draft_ccm": None, "raw_text": src.get("raw_text", ""),
+                          "mode": mode, "base": base_info, "read_ids": read_ids,
+                          "instruction": note, **stamp}
                 ExtractionRepo(team_id).save_result(client_id, case_id, record)
                 CaseRepo(team_id).update(client_id, case_id, {"status": "created"})
                 _seen.update(ok=False, error=err, model=model_id,
-                             tokens_in=(final or {}).get("tokens_in", 0),
-                             tokens_out=(final or {}).get("tokens_out", 0))
+                             tokens_in=src.get("tokens_in", 0),
+                             tokens_out=src.get("tokens_out", 0),
+                             reasoning_tokens=src.get("reasoning_tokens", 0),
+                             cached_tokens=src.get("cached_tokens", 0),
+                             meta=_with_prepare(src.get("run_meta"), _seen))
         except Exception as exc:                                       # noqa: BLE001
             # UNHANDLED IS NOT AN OPTION ON A GENERATOR THAT IS ALREADY
             # STREAMING. Before this, nothing between the try above and the
@@ -999,7 +1059,8 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
             import traceback
             traceback.print_exc()
             CaseRepo(team_id).update(client_id, case_id, {"status": "created"})
-            _seen.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+            _seen.update(ok=False, error=f"{type(exc).__name__}: {exc}",
+                         meta={"front": "app", "cat": "server"})
             yield _sse({"type": "error",
                         "error": f"Extraction failed: {exc}"})
         finally:
@@ -1008,6 +1069,7 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
             if tmp:
                 _safe_rmtree(tmp)
             cancel.end(run_id)
+            activity.finish(pet, activity.outcome_of(_seen))
             # Exactly once per generator, on every exit path — completion,
             # error, or the client hanging up. record() never raises and never
             # blocks, so it is safe in a finally.
@@ -1017,6 +1079,9 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
                 model=_seen.get("model", model_id),
                 tokens_in=_seen.get("tokens_in", 0),
                 tokens_out=_seen.get("tokens_out", 0),
+                reasoning_tokens=_seen.get("reasoning_tokens", 0),
+                cached_tokens=_seen.get("cached_tokens", 0),
+                meta=_seen.get("meta"),
                 ms=int((_time.time() - started) * 1000),
                 ok=_seen.get("ok", False),
                 # An empty _seen means the generator was closed before any
@@ -1024,7 +1089,7 @@ def extract_stream(client_id: str, case_id: str, model_id: str = None,
                 # failure of the model. Worth telling apart on the dashboard.
                 error=_seen.get("error") if _seen else
                       "the stream ended before the extraction finished",
-                kit_version=stamp.get("kit_version"),
+                res_version=stamp.get("res_version"),
             )
 
     return StreamingResponse(event_gen(), media_type="text/event-stream",

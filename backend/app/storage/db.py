@@ -68,7 +68,10 @@ CREATE TABLE IF NOT EXISTS users (
     role          TEXT NOT NULL CHECK (role IN ('member','team_admin','owner')),
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
     created_at    TEXT NOT NULL,
-    last_login_at TEXT
+    last_login_at TEXT,
+    -- 1 after somebody ELSE set this password: it is a temporary one and the
+    -- person must choose their own before the app opens.
+    must_change   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS advisors (
@@ -129,8 +132,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
   ms              INTEGER NOT NULL DEFAULT 0,
   ok              INTEGER NOT NULL DEFAULT 1,
   error           TEXT,
-  kit_version     TEXT,
-  sent_at         TEXT              -- NULL until the control plane has it
+  res_version     TEXT,
+  sent_at         TEXT,             -- NULL until the control plane has it
+  meta            TEXT              -- JSON, a few counts about HOW a run went
 );
 CREATE INDEX IF NOT EXISTS idx_usage_day  ON usage_events(day);
 -- WHAT HAS BEEN REPORTED, AND WHAT HAS NOT. NULL means unsent.
@@ -157,6 +161,42 @@ CREATE INDEX IF NOT EXISTS idx_usage_day  ON usage_events(day);
 -- is guaranteed to be there.
 CREATE INDEX IF NOT EXISTS idx_usage_team ON usage_events(team_id, day);
 CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_events(user_id, day);
+
+-- Two rare records sent to the supplier: terms accepted and password reset
+-- requested. Opaque ids only. sent_at NULL means not yet delivered.
+CREATE TABLE IF NOT EXISTS ops_events (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts        TEXT NOT NULL,           -- ISO-8601 UTC
+  kind      TEXT NOT NULL,           -- terms.accepted, password.reset
+  team_id   TEXT,
+  user_id   TEXT,
+  role      TEXT,
+  ok        INTEGER NOT NULL DEFAULT 1,
+  detail    TEXT,                    -- small JSON, scrubbed
+  sent_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ops_unsent ON ops_events(id) WHERE sent_at IS NULL;
+
+-- Who accepted which version of the terms of use, and when. One row per person
+-- per version, so a new version asks everyone again and the old acceptances stay
+-- on record.
+CREATE TABLE IF NOT EXISTS terms_acceptance (
+    user_id     TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, version)
+);
+
+-- The firm owner's forgotten-password requests made on THIS install. The secret
+-- that proves a browser is the one that asked is kept only as a hash.
+CREATE TABLE IF NOT EXISTS password_resets (
+    request_id TEXT PRIMARY KEY,
+    nonce_hash TEXT NOT NULL,
+    code       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at    TEXT
+);
 """
 
 
@@ -238,7 +278,20 @@ def ensure_columns() -> None:
         c.execute("ALTER TABLE sessions ADD COLUMN active_team_id TEXT")
         c.commit()
 
+    have = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+    if "must_change" not in have:
+        c.execute("ALTER TABLE users ADD COLUMN must_change INTEGER NOT NULL DEFAULT 0")
+        c.commit()
+
     have = {r["name"] for r in c.execute("PRAGMA table_info(usage_events)")}
+    if "res_version" not in have:
+        older = sorted(n for n in have if n.endswith("_version"))
+        if older:
+            c.execute(f'ALTER TABLE usage_events RENAME COLUMN "{older[0]}" TO res_version')
+        else:
+            c.execute("ALTER TABLE usage_events ADD COLUMN res_version TEXT")
+        c.commit()
+        have = {r["name"] for r in c.execute("PRAGMA table_info(usage_events)")}
     if "sent_at" not in have:
         c.execute("ALTER TABLE usage_events ADD COLUMN sent_at TEXT")
         # EVERYTHING ALREADY ON DISK IS MARKED SENT, and that is a deliberate
@@ -253,6 +306,12 @@ def ensure_columns() -> None:
         # is that nothing is lost from here on.
         c.execute("UPDATE usage_events SET sent_at = 'pre-upgrade' "
                   "WHERE sent_at IS NULL")
+
+    # HOW A RUN WENT, not what it was about: provider, generation id, finish
+    # reason, time to first token, document and parameter counts. Added in
+    # 0.7.14 so "why was this run slow?" can be answered from the run itself.
+    if "meta" not in have:
+        c.execute("ALTER TABLE usage_events ADD COLUMN meta TEXT")
 
     # OUTSIDE the "if the column is missing" branch, on purpose. A fresh
     # database is created with sent_at already present, so it never enters that

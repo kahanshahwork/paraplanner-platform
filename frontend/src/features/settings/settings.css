@@ -132,3 +132,11 @@
 .set-row:last-child { border-bottom:0; }
 .set-label { color:rgba(127,127,127,.95); }
 .set-value { font-weight:600; }
+
+.set-warn-inline { color: #e0a43a; }
+
+/* a small "new" tag beside a card title */
+.set-pill {
+  margin-left: 8px; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  padding: 2px 7px; border-radius: 999px; background: var(--green-soft); color: var(--green); vertical-align: middle;
+}

@@ -8,11 +8,11 @@ What changed in build 0.7.13 and why. Read it with `ParaIQ-Global-Context.md`. T
 
 ## Status — read this first
 
-Written and tested here only. Nothing is promoted to live. Version numbers in the code are not changed (release bump later).
+**Updated 2026-10-16.** Built and tested in the scratch copy, tried by the owner in the demo app, then promoted to the live repo and installed on the owner's own PC for testing. The version in `version.py` and `paraplanner.iss` is **0.7.13** in both repos. Kits (KB 8.12.0) are on the live Worker. Not confirmed: that any client firm has the setup, or that the release notice was published.
 
 | Item | Tested here | Confirmed in the demo app by the owner |
 |---|---|---|
-| Table repair | 76 Node checks incl. 3,000 randomised broken tables; mutation-checked | Not yet |
+| Table repair | 76 Node checks incl. 3,000 randomised broken tables; mutation-checked | Tried in the demo; in the live app a table-per-part strategy was the model's own output, not the repair |
 | On-screen fallback | Seeded browser walk-through; 5 Node checks | Not yet |
 | Lenient chart JSON | In the 76 checks | Not yet |
 | Server record and log | 20 + 37 backend checks | Not yet |
@@ -60,3 +60,15 @@ When a reply is stored, the lint counts what the screen would have to repair (`t
 ## Files changed
 
 Frontend: `mdRepair.js` (new), `mdRepair.test.mjs` (new), `richText.test.mjs` (new), `richText.js`, `chart.js`, `RichMessage.jsx`. Backend: `render_lint.py` (new), `render_lint_test.py` (new), `chat_store.py`, `routers/chat.py`, `chat_artefacts_test.py`. Root: `preflight.py`. Docs: this file, `ParaIQ-Global-Context.md`.
+
+## 7. Also fixed in this build
+
+**`activation_test.py` (false alarm, test only).** "three rapid changes collapse into one send — sent 2" failed 2 runs in 5 on the owner's Windows PC and blocked the build. Cause: a `telemetry-hello` thread started by an earlier settings save in that file greets the control plane and then sends a roster, landing inside the debounce window. The test now ignores sends from that thread and waits 0.5 s plus 1 s. Mutation-checked (with the debounce's cancel removed the test fails) and run 16 times at once without a failure. The app is unchanged; the real debounce is 3 seconds.
+
+## 8. How it was released
+
+Steps, in order, as taken: preflight in the demo (54 suites, 1,721 checks, all passing) → `sync_apps.py promote --apply` (49 files updated, 58 added, 107 in all; `channel.json` untouched) → kits published to the live Worker with `promote.py --only kits --apply` (checksums comprehension `be97bddfaa`, readiness `1d573c084e`, SoA `1ed24cb1ff`; all Workers lines `same`) → live frontend build, live preflight, `build.py`, `ISCC.exe` → install on the owner's PC. **Order to follow next time:** kits and the release notice go **after** clients have the new setup (a 0.7.7 install cannot draw charts or diagrams). Full runbook: `ParaIQ-Global-Context.md`, section 13.
+
+## 9. Seen in live testing, not changed
+
+A strategy came back as one table per part (empty header, bold first column, a Copy button each) instead of the single table the kit asks for. A probe of the repair shows it never splits a valid table, so the model wrote them that way; the owner told the model to answer as per the kit and it did. The optional fix (join back-to-back empty-header tables) and a kit wording tightening are listed in Global Context section 16 and need the owner's go-ahead (suggested version 0.7.14).

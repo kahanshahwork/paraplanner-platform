@@ -6,3 +6,5 @@
 #define FirewallRule     "ParaIQ"
 #define AppPort          "8000"
 #define InstallerPrefix  "ParaIQSetup"
+#define OldTaskDir       "{commonappdata}\Paraplanner-Updater"
+#define OldTaskName      "ParaIQ Updater"

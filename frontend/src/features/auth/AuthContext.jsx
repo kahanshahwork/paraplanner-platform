@@ -29,7 +29,15 @@ export function AuthProvider({ children }) {
                                       // withdrawn this installation's licence.
                                       // Holds the reason, so the lock screen can
                                       // say which of the two it is.
-                                      locked: null });
+                                      locked: null,
+                                      // Who owns this software: shown on every screen.
+                                      copyright: "",
+                                      // True while the password in use is a temporary
+                                      // one somebody else set.
+                                      mustChange: false,
+                                      // The terms in force and whether THIS person
+                                      // has accepted that version. Null signed out.
+                                      terms: null });
 
   const refresh = useCallback(async () => {
     try {
@@ -42,13 +50,17 @@ export function AuthProvider({ children }) {
                   needsActivation: s.needs_activation === true,
                   firm: s.firm || null,
                   channel: s.channel || "live",
-                  channelLabel: s.channel_label || "" });
+                  channelLabel: s.channel_label || "",
+                  copyright: s.copyright || "",
+                  mustChange: s.must_change_password === true,
+                  terms: s.terms || null });
     } catch {
       // The server is unreachable. Treat it as signed out rather than crashing
       // to a blank page — the login screen at least says something.
       setState((prev) => ({ loading: false, user: null, needsSetup: false,
                             needsActivation: false, firm: null,
-                            channel: prev.channel, channelLabel: prev.channelLabel }));
+                            channel: prev.channel, channelLabel: prev.channelLabel,
+                            copyright: prev.copyright, mustChange: false, terms: null }));
     }
   }, []);
 

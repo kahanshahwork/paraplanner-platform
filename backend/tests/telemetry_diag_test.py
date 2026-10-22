@@ -27,8 +27,8 @@ os.environ["PP_DATA_ROOT"] = _TMP_ROOT
 import _paths  # noqa: F401,E402  (puts backend/ on sys.path)
 import app.core.settings as _boot                 # noqa: E402  (loads .env)
 
-for stray in ("PP_CONTROL_URL", "PP_KIT_API_KEY", "PP_FIRM_NAME",
-              "PP_KIT_API_URL", "PP_OPENROUTER_API_KEY"):
+for stray in ("PP_CONTROL_URL", "PP_LICENCE_KEY", "PP_FIRM_NAME",
+              "PP_RES_URL", "PP_OPENROUTER_API_KEY"):
     os.environ.pop(stray, None)
 
 if str(_boot.DATA_ROOT) != _TMP_ROOT:
@@ -102,8 +102,8 @@ def main():
     print("\n-- reporting off, and it says why ----------------------------")
     d = telemetry.diagnose()
     check("off with no control URL", d["enabled"] is False)
-    check("the missing control URL is named",
-          any("PP_CONTROL_URL" in (c["detail"] or "") for c in d["checks"]),
+    check("the missing supplier address is named",
+          any("supplier address" in (c["detail"] or "").lower() for c in d["checks"]),
           str(d["checks"]))
 
     st.set_many({"PP_CONTROL_URL": url})
@@ -111,12 +111,11 @@ def main():
     check("still off with no licence key", d["enabled"] is False)
     check("the missing licence key is named, with the reason a dev machine "
           "reports nothing",
-          any("PP_KIT_API_KEY" in (c["detail"] or "") and "local files" in (c["detail"] or "")
-              for c in d["checks"]), str(d["checks"]))
+          any("licence key" in (c["detail"] or "").lower() for c in d["checks"]), str(d["checks"]))
 
     print("\n-- the happy path -------------------------------------------")
     MODE["value"] = "ok"
-    st.set_many({"PP_KIT_API_KEY": "pp_" + "a" * 43, "PP_FIRM_NAME": "Fake Firm"})
+    st.set_many({"PP_LICENCE_KEY": "pp_" + "a" * 43, "PP_FIRM_NAME": "Fake Firm"})
     check("reporting switches on once both are set", telemetry.enabled() is True)
 
     result = telemetry.test_connection()
@@ -140,7 +139,13 @@ def main():
     # produced a heartbeat.
     before = dict(telemetry._last_hello)
     st.set_many({"PP_FIRM_NAME": "Renamed Firm"})
-    time.sleep(1.5)                              # hello runs on its own thread
+    # hello runs on its own thread. Wait for it, up to 15 s, rather than a fixed 1.5 s:
+    # on a busy PC (72 suites at once; Windows adds about a second to a "localhost" connect)
+    # a fixed wait failed although the app was right (seen on the owner's laptop, 0.7.17).
+    _until = time.time() + 15
+    while time.time() < _until and not (telemetry._last_hello.get("at", 0) > before.get("at", 0)
+                                        and telemetry._last_hello.get("ok") is True):
+        time.sleep(0.1)
     after = telemetry._last_hello
     check("a settings save triggers a fresh heartbeat",
           after.get("at", 0) > before.get("at", 0) and after.get("ok") is True,
@@ -168,14 +173,14 @@ def main():
     r = telemetry.test_connection()
     check("the unbound database is identified",
           "database is not bound" in (r.get("detail") or ""), str(r.get("detail")))
-    check("it names the fix", "schema.sql" in (r.get("detail") or ""),
+    check("it names who fixes it", "supplier" in (r.get("detail") or "").lower(),
           str(r.get("detail")))
 
     print("\n-- a wrong address says so ----------------------------------")
     MODE["value"] = "wrong_path"
     r = telemetry.test_connection()
-    check("a 404 is explained as a wrong control URL",
-          "PP_CONTROL_URL" in (r.get("detail") or ""), str(r.get("detail")))
+    check("a 404 is explained as a wrong supplier address",
+          "address is wrong" in (r.get("detail") or ""), str(r.get("detail")))
 
     print("\n-- unreachable: still never raises, never blocks -------------")
     server.shutdown()

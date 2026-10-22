@@ -72,6 +72,9 @@ class User:
     # Only meaningful for an owner, who belongs to no team and must be working
     # in one. Set on the session, never accepted from the browser.
     active_team_id: Optional[str] = None
+    # True while the password is one somebody else set. The screen holds the
+    # person at "choose your own password" until it is false.
+    must_change: bool = False
 
     @property
     def is_owner(self) -> bool:
@@ -90,10 +93,12 @@ class User:
 
 
 def _row_to_user(row, active_team_id: Optional[str] = None) -> User:
+    keys = row.keys()
     return User(user_id=row["user_id"], username=row["username"],
                 display_name=row["display_name"], team_id=row["team_id"],
                 role=row["role"], status=row["status"],
-                active_team_id=active_team_id)
+                active_team_id=active_team_id,
+                must_change=bool(row["must_change"]) if "must_change" in keys else False)
 
 
 # --------------------------------------------------------------------------- #
@@ -217,13 +222,50 @@ def set_user_status(user_id: str, status: str) -> None:
             c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
 
-def set_password(user_id: str, password: str) -> None:
+def set_password(user_id: str, password: str, must_change: bool = False) -> None:
+    """Set a password and end every open session of that person.
+
+    `must_change` is True when somebody ELSE chose it (an owner or team admin
+    resetting a colleague): it is a temporary password, so the person is held at
+    "choose your own" after signing in. A person changing their own, or an owner
+    choosing a new one after the supplier approved a reset, passes False.
+    """
     if len(password) < 8:
         raise ValueError("the password must be at least 8 characters")
     with db.tx() as c:
-        c.execute("UPDATE users SET password_hash = ? WHERE user_id = ?",
-                  (hash_password(password), user_id))
+        c.execute("UPDATE users SET password_hash = ?, must_change = ? WHERE user_id = ?",
+                  (hash_password(password), 1 if must_change else 0, user_id))
         c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+
+def change_own_password(user_id: str, current: str, new: str,
+                        keep_token: Optional[str] = None) -> None:
+    """The person's own change: needs the password they have now.
+
+    Keeps the session they are using (so choosing a new password after a reset
+    does not sign them straight out again); every OTHER session of theirs ends.
+    """
+    row = db.conn().execute("SELECT password_hash FROM users WHERE user_id = ?",
+                            (user_id,)).fetchone()
+    if row is None or not verify_password(current, row["password_hash"]):
+        raise ValueError("that is not your current password")
+    if len(new) < 8:
+        raise ValueError("the new password must be at least 8 characters")
+    if new == current:
+        raise ValueError("choose a password different from the one you have now")
+    with db.tx() as c:
+        c.execute("UPDATE users SET password_hash = ?, must_change = 0 WHERE user_id = ?",
+                  (hash_password(new), user_id))
+        c.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?",
+                  (user_id, keep_token or ""))
+
+
+def list_owners() -> list[dict]:
+    """The firm's active owner accounts, for the supplier-approved reset."""
+    rows = db.conn().execute(
+        "SELECT user_id, username, display_name FROM users"
+        " WHERE role = 'owner' AND status = 'active' ORDER BY created_at").fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_user(user_id: str) -> Optional[User]:

@@ -67,7 +67,9 @@ function PersonRow({ p, me, isOwner, onToggle, onPassword, onDelete }) {
     <div className={"person" + (p.status === "active" ? "" : " is-disabled")}>
       <div className="person-who">
         <strong>{p.display_name || p.username}</strong>
-        <span className="person-username">{p.username}</span>
+        <span className="person-username" title="The user ID this person signs in with">
+          user ID: {p.username}
+        </span>
       </div>
 
       {/* ROLE AND STATUS ARE SEPARATE, AND THAT IS THE POINT. They used to
@@ -81,7 +83,8 @@ function PersonRow({ p, me, isOwner, onToggle, onPassword, onDelete }) {
 
       {!isSelf && (
         <div className="person-actions">
-          <button className="ghost" onClick={() => onPassword(p)}>Password</button>
+          <button className="ghost" onClick={() => onPassword(p)}
+                  title="Set a temporary password if they have forgotten theirs">Reset password</button>
           {/* Disable comes before Delete on purpose: it is what somebody
               leaving usually needs, and it keeps their history intact. */}
           <button className="ghost" onClick={() => onToggle(p)}>
@@ -163,11 +166,13 @@ export default function Admin() {
   };
 
   const resetPassword = async (u) => {
-    const pw = prompt(`New password for ${u.username} (at least 8 characters)`);
+    const pw = prompt(`Temporary password for ${u.display_name || u.username} (user ID: ${u.username}). ` +
+                      `At least 8 characters. They will be asked to choose their own when they sign in.`);
     if (!pw) return;
     try {
       await api.setPassword(u.user_id, pw);
-      alert(`Password changed. ${u.username} has been signed out of any open sessions.`);
+      alert(`Done. Give ${u.display_name || u.username} the temporary password and their user ID (${u.username}). ` +
+            `They have been signed out of any open sessions and must choose their own password at their next sign-in.`);
     } catch (err) { setError(String(err.message || err)); }
   };
 

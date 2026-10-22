@@ -91,6 +91,16 @@ def redirect_output() -> None:
         # Truncated each run on purpose. This is "what happened this time",
         # not an audit trail, and an unbounded log on a machine nobody
         # administers eventually becomes its own problem.
+        # THE PREVIOUS RUN'S LOG IS KEPT as launcher.prev.log. The file is still
+        # rewritten each run (an unbounded log on a machine nobody administers
+        # becomes its own problem), but "it failed yesterday and somebody
+        # restarted it today" no longer destroys the only evidence. The
+        # longer-lived, rotating record is in the data folder (_logs).
+        try:
+            if LOG_FILE.exists():
+                os.replace(LOG_FILE, LOG_DIR / "launcher.prev.log")
+        except OSError:
+            pass
         stream = open(LOG_FILE, "w", encoding="utf-8", buffering=1)
         sys.stdout = stream
         sys.stderr = stream
@@ -101,6 +111,26 @@ def redirect_output() -> None:
         # has isatty(), so uvicorn is satisfied even with nowhere to write.
         import io
         sys.stdout = sys.stderr = io.StringIO()
+
+
+def open_url() -> str:
+    """The address to open: this app, with the screen build in the query string.
+
+    A browser may answer a plain http://localhost:8000/ from its own cache
+    without asking this server, and a cached page from an older build is the old
+    screens under a new version number. A different URL cannot be answered from
+    that cache, so the very first page after every launch comes from the server.
+    The page removes the parameter again once it has loaded.
+    """
+    token = str(int(time.time()))
+    try:
+        import json
+        info = json.loads((HERE / "frontend" / "dist" / "build.json").read_text(encoding="utf-8"))
+        token = str(info.get("ui_build") or token)
+    except Exception:                          # noqa: BLE001
+        pass
+    from urllib.parse import quote
+    return f"http://localhost:{PORT}/?ui={quote(token)}"
 
 
 def message(title: str, body: str, error: bool = False) -> None:
@@ -204,6 +234,12 @@ def main() -> int:
                 f"a few seconds and try again.", error=True)
         return 1
 
+    # The desktop pets' key: random, made fresh at every start, known only to this
+    # process and the overlay it starts. The overlay shows it to the app as proof it
+    # is the overlay; nobody else has it, so nobody else can read the pet feed.
+    import secrets
+    os.environ["PARAIQ_OVERLAY_TOKEN"] = secrets.token_urlsafe(32)
+
     srv = Server()
     threading.Thread(target=srv.run, name="uvicorn", daemon=True).start()
 
@@ -226,8 +262,21 @@ def main() -> int:
 
     print("server is up")
 
-    url = f"http://localhost:{PORT}"
+    url = open_url()
     webbrowser.open(url)
+
+    # THE DESKTOP PETS. Started beside the app as a separate process, and only on
+    # Windows. Wrapped so that whatever goes wrong here can never stop the app.
+    pets = None
+    if os.name == "nt":
+        try:
+            from app.overlay import supervisor as _sup
+            from app.services import pets_prefs as _prefs
+            pets = _sup.Supervisor(lambda: _prefs.load()["enabled"], _sup.spawn_real(PORT, BACKEND))
+            pets.start_thread()
+        except Exception as _exc:              # noqa: BLE001
+            print(f"desktop pets could not be started: {_exc}")
+            pets = None
 
     try:
         import pystray
@@ -236,7 +285,7 @@ def main() -> int:
         # No tray available: keep serving rather than exiting. A running app
         # with an awkward way to stop it beats no app at all.
         message(TITLE,
-                f"{TITLE} is running at {url}\n\nThe tray icon could not "
+                f"{TITLE} is running at http://localhost:{PORT}\n\nThe tray icon could not "
                 f"be created. To stop it, end 'pythonw.exe' in Task Manager.")
         while True:
             time.sleep(3600)
@@ -253,8 +302,25 @@ def main() -> int:
         icon.notify(f"{lan_url()} copied — colleagues can use this address",
                     TITLE)
 
+    def pets_on(item=None) -> bool:
+        try:
+            from app.services import pets_prefs
+            return bool(pets_prefs.load()["enabled"])
+        except Exception:                      # noqa: BLE001
+            return False
+
+    def on_pets(icon, item):
+        # The same switch as Settings -> Pets. The supervisor sees it within seconds.
+        try:
+            from app.services import pets_prefs
+            pets_prefs.save({"enabled": not pets_on()})
+        except Exception as exc:               # noqa: BLE001
+            print(f"could not change the pets setting: {exc}")
+
     def on_quit(icon, item):
         icon.visible = False
+        if pets is not None:
+            pets.stop()
         srv.stop()
         icon.stop()
 
@@ -263,6 +329,8 @@ def main() -> int:
         menu=pystray.Menu(
             pystray.MenuItem(f"Open {TITLE}", on_open, default=True),
             pystray.MenuItem("Copy address for colleagues", on_copy),
+            *([pystray.MenuItem("Show pets on the desktop", on_pets, checked=pets_on)]
+              if os.name == "nt" else []),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(f"Stop {TITLE}", on_quit),
         ))

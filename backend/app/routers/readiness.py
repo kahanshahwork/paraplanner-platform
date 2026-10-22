@@ -5,12 +5,13 @@ The review is a SIBLING artefact to the CCM: generated from the current draft,
 stored per case, regenerable at will, disposed (dismiss / edit / add) by the
 paraplanner, and finally exported as the query pack sent to the adviser.
 """
-from fastapi import Depends, APIRouter, HTTPException, UploadFile, File
+from fastapi import Depends, APIRouter, HTTPException, UploadFile, File, Request
 from pydantic import BaseModel
 from typing import Optional
 import time as _time
 from app.services import telemetry
 from app.services import cancel
+from app.services import activity   # the desktop pets: what is running, how it ended
 
 from app.routers.auth import current_user
 
@@ -40,7 +41,7 @@ def _team_of(user, requested: Optional[str] = None) -> str:
 
 from app.core.config import DEFAULT_EXTRACTION_MODEL
 from app.storage.repositories import CaseRepo
-from app.services import readiness, run_history, answers_import
+from app.services import readiness, run_history, answers_import, run_instruction
 
 readiness_router = APIRouter(prefix="/api", tags=["readiness"])
 
@@ -63,10 +64,11 @@ def get_review(client_id: str, case_id: str, user=Depends(current_user), team: O
 
 
 @readiness_router.get("/clients/{client_id}/cases/{case_id}/review/stream")
-def stream_review(client_id: str, case_id: str,
+def stream_review(client_id: str, case_id: str, request: Request,
                   model_id: str | None = None,
                   reasoning_effort: str | None = None,
                   run_id: str | None = None,
+                  instruction: str | None = None,
                   user=Depends(current_user), team: Optional[str] = None):
     """Streaming review — the path the UI uses.
 
@@ -81,11 +83,21 @@ def stream_review(client_id: str, case_id: str,
 
     if not CaseRepo(team_id).get(client_id, case_id):
         raise HTTPException(404, "case not found")
+    # The adviser's own note for this run, checked before the stream opens so a
+    # note that is too long comes back as a message, not as a shortened note.
+    try:
+        note = run_instruction.clean(instruction)
+    except run_instruction.TooLong as exc:
+        raise HTTPException(400, str(exc))
     # ASSIGNED, NOT SUBMITTED. A model id arriving from the browser is ignored
     # — it is a query parameter, so anyone who can open the review screen could
     # otherwise point a run at whichever model they liked, billed to us.
     from app.services import task_models as _tm
-    mid = _tm.model_for(_tm.REVIEW, DEFAULT_EXTRACTION_MODEL)
+    not_assigned = ""
+    try:
+        mid = _tm.require_model(_tm.REVIEW, DEFAULT_EXTRACTION_MODEL)
+    except _tm.NotAssigned as exc:
+        mid, not_assigned = None, str(exc)
     reasoning_effort = _tm.effort_for(_tm.REVIEW)
 
     started = _time.time()
@@ -93,6 +105,7 @@ def stream_review(client_id: str, case_id: str,
     # Named by the client so it can be stopped. Optional: without one the run
     # behaves exactly as it did before, which keeps any older caller working.
     token = cancel.begin(run_id, user.user_id, "Initial review")
+    _here = activity.request_is_local(request)       # for the desktop pet
 
     def gen():
         # A GET with side effects: this request IS the run. EventSource
@@ -102,8 +115,18 @@ def stream_review(client_id: str, case_id: str,
         # here, which switches the behaviour off. The browser can no longer
         # restart the run on its own, whatever the client-side code does.
         yield "retry: 86400000\n\n"
+        # Started HERE, after the first yield and just before the try that ends it:
+        # a response that is closed before it ever starts must not leave a pet
+        # working for ever.
+        pet = activity.start(user.user_id, "Initial review", team_id=team_id, client_id=client_id,
+                             case_id=case_id, local=_here)
         try:
-            for ev in readiness.stream_review(client_id, case_id, mid, reasoning_effort, team=team_id):
+            if mid is None:
+                _seen.update(ok=False, error=not_assigned, meta={"front": "AI", "cat": "route"})
+                yield f"data: {_json.dumps({'type': 'error', 'error': not_assigned})}\n\n"
+                return
+            for ev in readiness.stream_review(client_id, case_id, mid, reasoning_effort, team=team_id,
+                                          instruction=note):
                 # CHECKED BETWEEN EVENTS, which is the only place it can be:
                 # the generator below is blocked inside a provider call the rest
                 # of the time. A review is minutes long, so the gap between
@@ -118,15 +141,20 @@ def stream_review(client_id: str, case_id: str,
                     _seen.update(ok=True, tokens_in=ev.get("tokens_in", 0),
                                  tokens_out=ev.get("tokens_out", 0),
                                  reasoning_tokens=ev.get("reasoning_tokens", 0),
-                                 kit_version=ev.get("kit_version"))
+                                 res_version=ev.get("res_version"),
+                                 meta=ev.get("run_meta"))
                 elif ev.get("type") == "error":
-                    _seen.update(ok=False, error=ev.get("error"))
+                    _seen.update(ok=False, error=ev.get("error"), meta=ev.get("run_meta"),
+                                 tokens_in=ev.get("tokens_in", 0),
+                                 tokens_out=ev.get("tokens_out", 0),
+                                 reasoning_tokens=ev.get("reasoning_tokens", 0))
                 yield f"data: {_json.dumps(ev)}\n\n"
         except Exception as e:                      # noqa: BLE001
             _seen.update(ok=False, error=str(e))
             yield f"data: {_json.dumps({'type': 'error', 'reason': 'server', 'error': str(e)})}\n\n"
         finally:
             cancel.end(run_id)
+            activity.finish(pet, activity.outcome_of(_seen))
         # RECORDED EVEN WHEN CANCELLED, with whatever it had spent. The tokens
         # were produced and billed before anyone pressed stop; a dashboard that
         # dropped cancelled runs would understate the real cost of the work.
@@ -138,7 +166,8 @@ def stream_review(client_id: str, case_id: str,
             reasoning_tokens=_seen.get("reasoning_tokens", 0),
             ms=int((_time.time() - started) * 1000),
             ok=_seen.get("ok", False), error=_seen.get("error"),
-            kit_version=_seen.get("kit_version"),
+            res_version=_seen.get("res_version"),
+            meta=_seen.get("meta"),
         )
         # Terminator. Every path out of the review — complete, error, or an
         # exception above — ends with this, so the client has one unambiguous

@@ -74,6 +74,11 @@ check("no literal data folder", "Paraplanner\\data" not in code)
 check("no literal install folder", "\\ParaIQ" not in code.replace("{#", ""), True)
 used = set(re.findall(r"\{#(\w+)\}", code))
 provided = set(defs(live_inc)) | set(re.findall(r"^#define\s+(\w+)", code, re.M))
+# build.py writes a second include, legal.iss, holding the copyright line. Its
+# names count as defined only if build.py really writes them.
+_build_src = (HERE / "build.py").read_text(encoding="utf-8")
+if '#define AppCopyright' in _build_src and '"legal.iss"' in _build_src:
+    provided.add("AppCopyright")
 check("every {#Name} the script uses is defined", sorted(used - provided), [])
 
 print("\n-- build.py ships and demands channel.json ------------------------")

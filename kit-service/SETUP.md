@@ -90,8 +90,8 @@ On the admin page, type the firm name under **Issue a licence** and press
 Give them two lines for their `.env`:
 
 ```
-PP_KIT_API_URL=https://paraplanner-kits.yourname.workers.dev
-PP_KIT_API_KEY=pp_...
+PP_RES_URL=https://paraplanner-kits.yourname.workers.dev
+PP_LICENCE_KEY=pp_...
 ```
 
 Issue one licence per firm, never a shared one. It costs nothing and it means
@@ -108,7 +108,7 @@ paraplanner finishing a Statement of Advice.
 
 ## Updating a kit later
 
-Edit the files under `backend/app/kits/`, then `python publish_kits.py`. Every
+Edit the files under `backend/app/res_local/`, then `python publish_kits.py`. Every
 firm picks it up on their next fetch. No redeploy, no installer, nothing sent to
 anyone.
 
@@ -193,8 +193,12 @@ information in a database that was promised never to hold any.
 Tested by deliberately sending client names and message text and confirming
 none of it reaches the database.
 
-## Telling installs to update
+## What the apps tell the Worker (0.7.18)
 
-Under **Release**, enter a version and publish it. Every install learns about it
-on its next heartbeat. It does not force anything — a firm mid-Statement of
-Advice should not have the app restart under them.
+Each app sends one kind of request in the ordinary way: `/v1/events` carries new events, two rare records (terms accepted, password reset) and, when it changed, a snapshot of the PC; `/v1/hello` registers the PC and carries the same snapshot. The reply carries the current settings version and terms version, so a change you make on the Models screen reaches a PC within about a minute of its next activity.
+
+**Cloudflare free plan.** About 100,000 Worker requests and 100,000 D1 rows written a day; 50 D1 queries per request; 1,000 KV writes a day. The app side keeps well inside: no KV writes on the hot path, a few D1 queries per request, at most 1,500 events a day per PC, and a snapshot at most every 10 minutes and only when it changed. Limits are per account, so a second Worker for a troublesome firm would share them.
+
+**Reading a firm's problem.** Admin panel > **PCs**: a card per PC, worst first. *Last failure* is the exact error the person saw (an AI job that failed), with its front and cause. *Last program problem* is the exact message of a screen crash, server fault, install check failure, upload or prepare failure, sign-in, licence or network problem. *Details and recent jobs* shows the snapshot (version, screens, installed files, Office, disk, memory, model key and lease, supplier and model-service reachability, whether HTTPS is being inspected and by whom, proxy, security software, clock difference) and each job with the provider that served it, the tokens, the thinking, and anything the app changed on its own (a setting dropped, a provider pin dropped or ignored, an output limit refitted, a retry, a key renewed).
+
+**Updating a firm.** There is no remote updating. Send the new setup file. Deploy the Worker first if the build needs it (0.7.18 needs `2026-10-20.3`).

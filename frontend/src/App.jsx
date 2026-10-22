@@ -4,6 +4,9 @@ import { AuthProvider, useAuth } from "./features/auth/AuthContext";
 import Login from "./features/auth/Login";
 import Activate from "./features/auth/Activate";
 import Locked from "./features/auth/Locked";
+import MustChange from "./features/auth/MustChange";
+import TermsGate from "./features/auth/TermsGate";
+import { LegalBar } from "./features/auth/LegalNotice";
 import AppLayout from "./components/layout/AppLayout";
 import Dashboard from "./features/dashboard/Dashboard";
 import Advisors from "./features/advisors/Advisors";
@@ -19,6 +22,8 @@ import Admin from "./features/admin/Admin";
 import Settings from "./features/settings/Settings";
 import Backups from "./features/backups/Backups";
 import Usage from "./features/usage/Usage";
+import PetPreview from "./features/pets/PetPreview";
+import PetClicks from "./features/pets/PetClicks";
 
 import "./styles/theme.css";
 import "./features/dashboard/dashboard.css";
@@ -32,21 +37,30 @@ import "./features/dashboard/dashboard.css";
  * out user simply never reaches a page that asks for data.
  */
 function Gate() {
-  const { loading, user, needsSetup, needsActivation, firm, locked, refresh } = useAuth();
+  const { loading, user, needsSetup, needsActivation, firm, locked, refresh,
+          mustChange, terms } = useAuth();
   if (loading) return <div className="auth-booting" />;
   // THE LOCK COMES BEFORE EVERYTHING, INCLUDING ACTIVATION. A firm whose
   // licence was withdrawn must not be shown the activation box: that reads as
   // "type your key again", they would, it would be refused, and they would
   // conclude the app was broken rather than that their licence had ended.
-  if (locked) return <Locked reason={locked} firm={firm} />;
+  //
+  // THE COPYRIGHT NOTICE IS ON EVERY SCREEN A PERSON SEES BEFORE SIGNING IN
+  // (LegalBar), so it is read before anything is typed.
+  if (locked) return <><Locked reason={locked} firm={firm} /><LegalBar /></>;
   // ACTIVATION COMES FIRST, ALWAYS. Not a mode of the login screen but a
   // screen ahead of it: there is nothing useful to show a machine that has
   // not been licensed, and offering a signup form would produce an account
   // that cannot be used.
-  if (!user && needsActivation) return <Activate onActivated={refresh} />;
-  if (!user) return <Login needsSetup={needsSetup} firm={firm} onSignedIn={refresh} />;
+  if (!user && needsActivation) return <><Activate onActivated={refresh} /><LegalBar /></>;
+  if (!user) return <><Login needsSetup={needsSetup} firm={firm} onSignedIn={refresh} /><LegalBar /></>;
+  // A TEMPORARY PASSWORD ENDS HERE: nothing else opens until the person has
+  // chosen their own. Then the terms, once per person per version.
+  if (mustChange) return <><MustChange onDone={refresh} /><LegalBar /></>;
+  if (terms && terms.accepted === false) return <TermsGate onAccepted={refresh} />;
   return (
     <BrowserRouter>
+      <PetClicks />
       <Routes>
         <Route element={<AppLayout />}>
           <Route path="/" element={<Dashboard />} />
@@ -63,6 +77,8 @@ function Gate() {
           <Route path="/backups" element={<Backups />} />
           {/* Everyone can see usage; the page scopes itself. */}
           <Route path="/usage" element={<Usage />} />
+          {/* A preview with sample cases; not connected to any real run. */}
+          <Route path="/pets" element={<PetPreview />} />
           <Route path="/clients/:clientId" element={<ClientDetail />} />
           <Route path="/clients/:clientId/cases/:caseId" element={<CaseDetail />} />
           <Route path="/clients/:clientId/cases/:caseId/extract" element={<Extraction />} />

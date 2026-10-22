@@ -95,5 +95,23 @@ with tempfile.TemporaryDirectory() as t:
     check("exits with an error", code, 1)
     check("and says why in a message box", len(boxes) == 1 and "live app or the demo app" in boxes[0])
 
+    print("\n-- the browser is opened on an address a cache cannot answer -------")
+    import tempfile as _tf
+    fake_app = Path(_tf.mkdtemp())
+    (fake_app / "frontend" / "dist").mkdir(parents=True)
+    (fake_app / "frontend" / "dist" / "build.json").write_text(
+        json.dumps({"ui_build": "0.7.14+2610191200"}), encoding="utf-8")
+    m.HERE = fake_app
+    u = m.open_url()
+    check("it carries the screen build", u, "http://localhost:8000/?ui=0.7.14%2B2610191200")
+    (fake_app / "frontend" / "dist" / "build.json").unlink()
+    u = m.open_url()
+    check("with no build file it still carries a changing token",
+          u.startswith("http://localhost:8000/?ui=") and len(u) > len("http://localhost:8000/?ui="))
+    d.HERE = fake_app
+    check("the demo opens its own port", d.open_url().startswith("http://localhost:8001/?ui="), True)
+    src = (HERE / "launcher.pyw").read_text(encoding="utf-8-sig")
+    check("the previous run's log is kept, not overwritten", "launcher.prev.log" in src, True)
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

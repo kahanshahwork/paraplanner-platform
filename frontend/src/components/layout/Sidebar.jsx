@@ -1,7 +1,10 @@
+import { useState } from "react";
 import { NavLink } from "react-router-dom";
 import Orin from "../Orin";
 import { useAuth } from "../../features/auth/AuthContext";
+import { TermsDialog } from "../../features/auth/LegalNotice";
 import "./sidebar.css";
+import "../../features/auth/legal.css";
 
 const nav = [
   {
@@ -74,7 +77,8 @@ const ROLE_LABEL = { owner: "Firm owner", team_admin: "Team admin", member: "Par
 // renaming it to ParaIQ would rename the profession after the software.
 
 export default function Sidebar() {
-  const { user, signOut } = useAuth();
+  const { user, signOut, copyright } = useAuth();
+  const [showTerms, setShowTerms] = useState(false);
   // Two separate additions, not one: a team admin manages people, the owner
   // also manages the installation. Everyone else never learns either exists.
   const groups = [...nav];
@@ -136,6 +140,12 @@ export default function Sidebar() {
           </svg>
         </button>
       </div>
+      {/* THE COPYRIGHT STAMP, on every screen of the app. */}
+      <div className="rail-copy">
+        {copyright}{" "}
+        <button type="button" onClick={() => setShowTerms(true)}>Policy</button>
+      </div>
+      {showTerms && <TermsDialog onClose={() => setShowTerms(false)} />}
     </aside>
   );
 }

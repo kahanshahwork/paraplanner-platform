@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import json
 import shutil
 import subprocess
 import time
@@ -77,7 +78,7 @@ BACKEND_FILES = [
 # primary. Both exist because the cost of being wrong here is a firm's client
 # files or a live API key sitting inside a setup.exe.
 NEVER_COPY_DIRS = {"__pycache__", ".venv", "venv", "node_modules", ".git",
-                   "data", ".pytest_cache", ".ruff_cache", "kits"}
+                   "data", ".pytest_cache", ".ruff_cache", "res_local", "kits"}
 NEVER_COPY_FILES = {".env", ".env.local", ".env.production", "settings.json",
                     "control.db", "control.db-shm", "control.db-wal"}
 NEVER_COPY_SUFFIX = {".pyc", ".pyo", ".log", ".db", ".sqlite", ".sqlite3",
@@ -190,6 +191,97 @@ def fail(msg: str) -> "NoReturn":                      # type: ignore[valid-type
 # 1. Preconditions
 # --------------------------------------------------------------------------- #
 
+def read_app_version(repo: Path | None = None) -> str:
+    """The app version, read from the one place it is defined."""
+    import re
+    src = ((repo or REPO) / "backend" / "app" / "version.py").read_text(encoding="utf-8-sig")
+    m = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', src)
+    if not m:
+        fail("could not read APP_VERSION from backend\\app\\version.py")
+    return m.group(1)
+
+
+def dist_problems(dist: Path, version: str, src_root: Path) -> list:
+    """Reasons the built site must not be shipped. Empty means it may.
+
+    WHY THIS EXISTS. The bundle ships whatever is in frontend\\dist. If someone
+    changes the screens and forgets `npm run build` - or builds, then pulls newer
+    sources - the installer ships OLD SCREENS inside a NEW version number, and
+    nothing complains: the backend says 0.7.14, the browser shows last month's
+    page. That is a build the supplier can never tell from a good one, so the
+    build refuses it.
+    """
+    out = []
+    bj = dist / "build.json"
+    if not (dist / "index.html").is_file():
+        return ["frontend\\dist\\index.html is missing. Run `npm run build` in frontend\\."]
+    if not bj.is_file():
+        return ["frontend\\dist\\build.json is missing, so the screens carry no build id. "
+                "Run `npm run build` in frontend\\ with the current vite.config.js."]
+    try:
+        info = json.loads(bj.read_text(encoding="utf-8"))
+        build_id = str(info.get("ui_build") or "")
+    except Exception as exc:                                   # noqa: BLE001
+        return [f"frontend\\dist\\build.json is unreadable ({exc}). Run `npm run build`."]
+    if not build_id.startswith(version + "+"):
+        out.append(f"the screens were built as '{build_id}' but the app is {version}. "
+                   f"Run `npm run build` in frontend\\ again.")
+    # The sources must not be newer than the build. A little slack for clocks.
+    built = bj.stat().st_mtime
+    newest, newest_name = 0.0, ""
+    for root in ("src", "public"):
+        base = src_root / root
+        if base.is_dir():
+            for f in base.rglob("*"):
+                if f.is_file() and "node_modules" not in f.parts:
+                    m = f.stat().st_mtime
+                    if m > newest:
+                        newest, newest_name = m, str(f.relative_to(src_root))
+    for name in ("index.html", "vite.config.js", "package.json"):
+        f = src_root / name
+        if f.is_file() and f.stat().st_mtime > newest:
+            newest, newest_name = f.stat().st_mtime, name
+    if newest > built + 5:
+        out.append(f"frontend\\{newest_name} was changed after the last `npm run build`. "
+                   f"The installer would ship the OLD screens. Run `npm run build` "
+                   f"in frontend\\.")
+    return out
+
+
+def load_install_check():
+    """Import backend/app/services/install_check.py by path (it is stdlib-only)."""
+    import importlib.util
+    path = REPO / "backend" / "app" / "services" / "install_check.py"
+    spec = importlib.util.spec_from_file_location("install_check_for_build", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MANIFEST_INCLUDE = ["backend/app", "backend/channel.json", "frontend/dist", "launcher.pyw"]
+
+
+def write_manifest(stage: Path | None = None) -> dict:
+    """List every shipped file with its SHA-256, inside the bundle.
+
+    The installer verifies the installed files against this straight after
+    copying, and the app does the same at every start. See install_check.py.
+    """
+    stage = stage or STAGE
+    ic = load_install_check()
+    ui_build = ""
+    bj = stage / "frontend" / "dist" / "build.json"
+    if bj.is_file():
+        ui_build = str(json.loads(bj.read_text(encoding="utf-8")).get("ui_build") or "")
+    import datetime
+    manifest = ic.build_manifest(
+        stage, read_app_version(), ui_build,
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        MANIFEST_INCLUDE)
+    (stage / ic.MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+    return manifest
+
+
 def check_preconditions() -> str:
     step("Checking preconditions")
     if platform.system() != "Windows":
@@ -207,6 +299,10 @@ def check_preconditions() -> str:
         fail("frontend\\dist is missing or empty. Run `npm run build` in "
              "frontend\\ first — the bundle ships the built site, never Node.")
     say(f"frontend build present ({sum(1 for _ in dist.rglob('*') if _.is_file())} files)")
+    problems = dist_problems(dist, read_app_version(), REPO / "frontend")
+    if problems:
+        fail("the built site is not fit to ship:\n  " + "\n  ".join(problems))
+    say(f"screens are build {json.loads((dist / 'build.json').read_text(encoding='utf-8'))['ui_build']}")
 
     if not (REPO / "backend" / "app" / "main.py").is_file():
         fail("backend\\app\\main.py not found. Run this from installer\\ inside "
@@ -286,7 +382,7 @@ def install_python(arch: str) -> Path:
     say(f"{pth.name} configured (site enabled, backend on path)")
 
     exe = pydir / "python.exe"
-    out = subprocess.run([str(exe), "-V"], capture_output=True, text=True)
+    out = subprocess.run([str(exe), "-V"], capture_output=True, encoding="utf-8", errors="replace")
     if out.returncode != 0:
         fail(f"the embedded interpreter will not start: {out.stderr.strip()}")
     say(f"interpreter runs: {out.stdout.strip() or out.stderr.strip()}")
@@ -300,7 +396,7 @@ def install_pip(pydir: Path) -> None:
         fail("could not download get-pip.py")
     exe = pydir / "python.exe"
     out = subprocess.run([str(exe), str(getpip), "--no-warn-script-location"],
-                         capture_output=True, text=True)
+                         capture_output=True, encoding="utf-8", errors="replace")
     if out.returncode != 0:
         fail(f"get-pip failed:\n{out.stdout[-1500:]}\n{out.stderr[-1500:]}")
     say("pip installed")
@@ -314,12 +410,12 @@ def install_pip(pydir: Path) -> None:
     # like a pip fault and is really a missing build tool.
     out = subprocess.run([str(exe), "-m", "pip", "install", "setuptools", "wheel",
                           "--no-warn-script-location", "--disable-pip-version-check"],
-                         capture_output=True, text=True)
+                         capture_output=True, encoding="utf-8", errors="replace")
     if out.returncode != 0:
         fail(f"could not install setuptools/wheel:\n{out.stdout[-1500:]}\n"
              f"{out.stderr[-1000:]}")
     check = subprocess.run([str(exe), "-c", "import setuptools; print(setuptools.__version__)"],
-                           capture_output=True, text=True)
+                           capture_output=True, encoding="utf-8", errors="replace")
     if check.returncode != 0:
         fail(f"setuptools installed but will not import:\n{check.stderr[-800:]}")
     say(f"build tools installed (setuptools {check.stdout.strip()})")
@@ -331,7 +427,7 @@ def install_requirements(pydir: Path) -> None:
     req = REPO / "backend" / "requirements.txt"
     cmd = [str(exe), "-m", "pip", "install", "-r", str(req),
            "--no-warn-script-location", "--disable-pip-version-check"]
-    out = subprocess.run(cmd, capture_output=True, text=True)
+    out = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if out.returncode != 0:
         # The real cause is usually one line buried in a long traceback. Pulled
         # out and shown first, because scrolling back through pip's internals to
@@ -359,7 +455,7 @@ def install_requirements(pydir: Path) -> None:
     # required for document rendering.
     out = subprocess.run([str(exe), "-m", "pip", "install", "pystray==0.19.5",
                           "--no-warn-script-location", "--disable-pip-version-check"],
-                         capture_output=True, text=True)
+                         capture_output=True, encoding="utf-8", errors="replace")
     if out.returncode != 0:
         fail(f"pystray install failed:\n{out.stdout[-2000:]}")
     say("tray support installed")
@@ -397,7 +493,7 @@ def fix_pywin32(pydir: Path) -> None:
     check = subprocess.run(
         [str(pydir / "python.exe"), "-c",
          "import win32com.client, pythoncom, win32api; print('pywin32 ok')"],
-        capture_output=True, text=True, cwd=str(pydir))
+        capture_output=True, encoding="utf-8", errors="replace", cwd=str(pydir))
     if check.returncode != 0 or "pywin32 ok" not in check.stdout:
         fail(f"pywin32 still will not import:\n{check.stdout}\n{check.stderr}")
     say("verified: win32com, pythoncom and win32api all import")
@@ -492,6 +588,23 @@ def run_preflight() -> None:
     say("all suites passed")
 
 
+def protect_app() -> None:
+    step("Compiling the application and checking it for banned words")
+    sys.path.insert(0, str(HERE))
+    import protect
+    try:
+        result = protect.run(STAGE, STAGE / "python" / "python.exe", REPO / "frontend")
+    except Exception as exc:                                   # noqa: BLE001
+        fail(f"could not protect the application: {exc}")
+    say(f"{result['compiled']} files compiled; sources removed")
+    if result["found"]:
+        lines = [f"{rel}:{ln}: {text}" for rel, hits in sorted(result["found"].items())
+                 for ln, _kind, text in hits[:3]]
+        fail("the bundle contains words that describe how the product works behind the scenes:\n  "
+             + "\n  ".join(lines[:30]))
+    say("no banned words in names, strings or file names")
+
+
 def copy_app() -> None:
     step("Copying application files")
     total = 0
@@ -521,6 +634,10 @@ def copy_app() -> None:
     shutil.copy2(REPO / "assets" / "paraplanner.ico", STAGE / "assets" / "paraplanner.ico")
     shutil.copy2(HERE / "launcher.pyw", STAGE / "launcher.pyw")
     say(f"{total + 2} files staged in total")
+    protect_app()
+    manifest = write_manifest()
+    say(f"install_manifest.json: {len(manifest['files'])} files, screens "
+        f"{manifest['ui_build']}")
 
 
 # --------------------------------------------------------------------------- #
@@ -552,7 +669,8 @@ def verify() -> None:
             critical.add(str(rel))
             continue
         if rel.parts and rel.parts[0] in app_areas:
-            if f.suffix.lower() in NEVER_COPY_SUFFIX or "__pycache__" in rel.parts:
+            if (f.suffix.lower() in NEVER_COPY_SUFFIX and f.suffix.lower() != ".pyc") \
+                    or "__pycache__" in rel.parts or (rel.parts[0] == "backend" and f.suffix.lower() == ".py"):
                 hygiene.add(str(rel))
 
     if critical:
@@ -563,7 +681,7 @@ def verify() -> None:
     if hygiene:
         fail("compiled or cached files under the application folders:\n  "
              + "\n  ".join(sorted(hygiene)[:20]))
-    say("application folders are clean (no __pycache__, no .pyc)")
+    say("application folders are clean (no __pycache__, no source files)")
 
     src_ch, got_ch = REPO / "backend" / "channel.json", STAGE / "backend" / "channel.json"
     if not got_ch.is_file() or got_ch.read_bytes() != src_ch.read_bytes():
@@ -573,7 +691,17 @@ def verify() -> None:
 
     verify_notice_in_bundle()
 
-    for must in ["backend/app/main.py", "frontend/dist/index.html",
+    # The bundle must match its own manifest, and the manifest must describe the
+    # screens that were checked above. Run with the same code the installer will
+    # run on the firm's machine, so a disagreement is found here.
+    ic = load_install_check()
+    result = ic.verify(STAGE)
+    if result["status"] != "ok":
+        fail("the bundle does not match its own install_manifest.json:\n  "
+             + "\n  ".join(f"{b['file']}: {b['why']}" for b in result.get("bad", [])[:10]))
+    say(f"install manifest verifies ({result['checked']} files)")
+
+    for must in ["install_manifest.json", "backend/app/main.pyc", "backend/app/services/install_check.pyc", "frontend/dist/index.html",
                  "python/python.exe", "python/pythonw.exe",
                  "assets/paraplanner.ico", "launcher.pyw"]:
         if not (STAGE / must).exists():
@@ -590,7 +718,7 @@ def verify() -> None:
          "import sys; sys.path.insert(0, '.'); "
          "from app.main import app; "
          "print('routes:', len(app.routes))"],
-        capture_output=True, text=True, cwd=str(STAGE / "backend"), env=env)
+        capture_output=True, encoding="utf-8", errors="replace", cwd=str(STAGE / "backend"), env=env)
     if out.returncode != 0:
         fail("the bundled interpreter cannot import the app:\n"
              f"{out.stdout[-2000:]}\n{out.stderr[-2000:]}")
@@ -664,12 +792,39 @@ def write_channel_include():
     return ch
 
 
+def write_license():
+    """Put the copyright notice and the terms on the setup screen.
+
+    Generated here, not typed into the .iss, so what the installer says, what the
+    app's sign-in bar says and what Add/Remove Programs says are one text from
+    backend\\app\\legal_text.py. Written with a byte-order mark and Windows line
+    ends, which is what Inno's licence page reads cleanly.
+    """
+    step("Copyright notice and terms for the setup screen")
+    backend = str(REPO / "backend")
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    from app import legal_text
+    text = (legal_text.notice_text() + "\n\n" + "-" * 64 + "\n\n"
+            + legal_text.terms_plain() )
+    BUILD.mkdir(parents=True, exist_ok=True)
+    lic = BUILD / "license.txt"
+    lic.write_text(text.replace("\r\n", "\n").replace("\n", "\r\n"), encoding="utf-8-sig", newline="")
+    inc = BUILD / "legal.iss"
+    line = legal_text.copyright_line().replace('"', '""')
+    inc.write_text(f'#define AppCopyright "{line}"\r\n', encoding="utf-8-sig", newline="")
+    say(f"wrote {lic}")
+    say(f"wrote {inc}  ({legal_text.copyright_line()})")
+    return lic
+
+
 def main() -> int:
     print("Paraplanner bundle build")
     arch = check_preconditions()
     check_no_backups()
     check_notice_sources()
     ch = write_channel_include()
+    write_license()
     run_preflight()
 
     step("Clearing previous build")
